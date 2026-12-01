@@ -24,13 +24,13 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { parseArgs } from "node:util";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const TOOL_VERSION = "1.0.0";
 // Bump when extraction logic changes; packages indexed by an older extractor are re-read.
-const EXTRACTOR_VERSION = 5;
+const EXTRACTOR_VERSION = 6;
 // Version of the table and export layout other tools read (bumped on incompatible changes).
 const SCHEMA_VERSION = 1;
 const PAGE = 50;
@@ -1248,6 +1248,21 @@ function wholeConfigKey(expr) {
   return m && CONFIG_NAME.test(m[1]) ? m[2] ?? m[3] : null;
 }
 
+/** Activity namespaces whose connector is fixed (seen in bindings_v2.json of packages that use them). */
+const NS_CONNECTORS = {
+  "UiPath.MicrosoftOffice365.Activities.Mail": "uipath-microsoft-outlook365",
+  "UiPath.MicrosoftOffice365.Activities.Excel": "uipath-microsoft-onedrive",
+};
+
+/** A node named `local` directly under `n`, or under one of n's own property elements (n.Local.Prop), never deeper. */
+function propChild(n, local) {
+  for (const c of n.children) {
+    if (c.local === local) return c;
+    if (c.local.startsWith(n.local + ".")) for (const g of c.children) if (g.local === local) return g;
+  }
+  return null;
+}
+
 class PackageExtractor {
   constructor(db, pkg, ver, root, configValues) {
     this.db = db;
@@ -1255,6 +1270,7 @@ class PackageExtractor {
     this.ver = ver;
     this.root = root;
     this.config = configValues; // key -> [value, label, secret, isAssetSheet]
+    this.connectors = new Map(); // connection id or activity IdRef (lower case) -> connector key, from bindings_v2.json
     this.seen = new Set();
     this.edges = [];
     this.invocations = [];
@@ -1407,6 +1423,71 @@ class PackageExtractor {
     this.varSources.get(k).push(src);
   }
 
+  /** Connector keys by connection id and activity IdRef, from the package's bindings_v2.json. */
+  loadConnectionBindings(files) {
+    for (const bname of ["bindings_v2.json", ".local/content/bindings_v2.json"]) {
+      const b = files.get(bname);
+      if (!b) continue;
+      let doc;
+      try {
+        doc = jsonLoads(b);
+      } catch {
+        continue;
+      }
+      for (const r of (isObject(doc) && Array.isArray(doc.resources) ? doc.resources : [])) {
+        if (!isObject(r) || String(r.resource || "").toLowerCase() !== "connection") continue;
+        const connector = isObject(r.metadata) && typeof r.metadata.Connector === "string" ? r.metadata.Connector.trim() : "";
+        if (!connector) continue;
+        const id = isObject(r.value) && isObject(r.value.ConnectionId) ? r.value.ConnectionId.defaultValue : null;
+        for (const k of [r.key, id, r.activityId]) if (typeof k === "string" && k.trim()) this.connectors.set(k.trim().toLowerCase(), connector);
+      }
+      return;
+    }
+  }
+
+  /** The Integration Service connector an activity uses, and how it was found. */
+  connectorOf(n) {
+    const lit = (v) => (typeof v === "string" && v.trim() && !/^[{[]/.test(v.trim()) ? v.trim() : null);
+    const own = lit(n.attrs.ConnectorKey) || lit(n.attrs.Connector);
+    if (own) return [own, "high", null];
+    const params = propChild(n, "ConnectionParameters");
+    if (params && lit(params.attrs.ConnectorKey)) return [lit(params.attrs.ConnectorKey), "high", null];
+    for (const k of [lit(n.attrs.ConnectionId), lit(n.attrs["WorkflowViewState.IdRef"])]) {
+      if (k && this.connectors.has(k.toLowerCase())) return [this.connectors.get(k.toLowerCase()), "high", "connector from bindings_v2.json"];
+    }
+    const clr = (/^clr-namespace:([^;]+)/.exec(n.ns || "") || [])[1] || "";
+    if (NS_CONNECTORS[clr]) return [NS_CONNECTORS[clr], "medium", `connector from activity namespace ${clr}`];
+    return [clr || n.local, "low", "connector key not in the package; activity namespace shown"];
+  }
+
+  /** Typed Integration Service activities: CRUD-style (Connector, CrudOperation, BusinessEntity) and the *Connections activities. */
+  typedConnectorOperation(n, ctx, extractor) {
+    const L = n.local;
+    const crud = n.attrs.CrudOperation;
+    if (typeof crud === "string" && crud.trim() && !crud.startsWith("{") &&
+      (n.attrs.Connector || n.attrs.ConnectorKey || "ConnectionId" in n.attrs || propChild(n, "ConnectionParameters"))) {
+      const [connector, conf] = this.connectorOf(n);
+      const be = propChild(n, "BusinessEntity");
+      const em = be && propChild(be, "EntityMetadata");
+      const meta = {};
+      const dict = em && propChild(em, "Dictionary");
+      for (const c of (dict ? dict.children : [])) if (c.attrs.Key && c.text.trim()) meta[c.attrs.Key] = c.text.trim();
+      for (const k of ["Method", "FullPath", "Path"]) if (em && typeof em.attrs[k] === "string" && !meta[k]) meta[k] = em.attrs[k];
+      const object = String((be && be.attrs.Name) || (em && em.attrs.Name) || meta.Object || n.attrs.BusinessEntityName || "?").trim();
+      const value = [connector, crud.trim(), object || "?"].join(" ");
+      const p = meta.FullPath || meta.Path;
+      const det = [meta.Method && `method=${meta.Method}`, p && `path=${p}`, `activity=${L}`,
+        n.attrs.BusinessEntityName && `entity=${n.attrs.BusinessEntityName}`].filter(Boolean).join("; ");
+      this.edge("uses_connector_operation", value, ctx, value.toLowerCase(), det, true, extractor, conf === "low" ? "low" : "high");
+    } else if (L.endsWith("Connections") && L.length > "Connections".length && "ConnectionId" in n.attrs) {
+      // Typed activities such as GetEmailListConnections: the activity is the operation.
+      const [connector, conf, how] = this.connectorOf(n);
+      const value = [connector, L, "?"].join(" ");
+      this.edge("uses_connector_operation", value, ctx, value.toLowerCase(), [`activity=${L}`, how].filter(Boolean).join("; "), true, extractor,
+        conf === "low" ? "low" : "medium");
+    }
+  }
+
   visit(n, ctx, extractor) {
     const L = n.local;
     if (ctx.secret) { // inside Activity.Password (or another secret property): record a literal, read nothing else
@@ -1515,11 +1596,13 @@ class PackageExtractor {
         }
       }
     }
+    this.typedConnectorOperation(n, ctx, extractor);
     if ("ConnectionId" in n.attrs || "ConnectorKey" in n.attrs) {
-      const conn = n.attrs.ConnectorKey || n.attrs.Connector || L;
+      const [conn, conf, how] = this.connectorOf(n);
       const det = ["ConnectionName", "ConnectionAccountName", "ConnectionId", "ObjectName", "Operation"]
-        .filter((k) => n.attrs[k] && !n.attrs[k].startsWith("{")).map((k) => `${k}=${n.attrs[k]}`).join("; ");
-      this.edge("uses_connection", conn, ctx, conn.toLowerCase(), det || null, true, extractor, "high");
+        .filter((k) => n.attrs[k] && !n.attrs[k].startsWith("{")).map((k) => `${k}=${n.attrs[k]}`);
+      if (how) det.push(how);
+      this.edge("uses_connection", conn, ctx, conn.toLowerCase(), det.join("; ") || null, true, extractor, conf);
     }
     // generic attribute passes
     for (const [k, v] of Object.entries(n.attrs)) {
@@ -2296,6 +2379,7 @@ function extractOne(db, indexDir, p, kind = "process", origin = "download", forc
   }
 
   const ex = new PackageExtractor(db, pkg, ver, p, configValues);
+  ex.loadConnectionBindings(files);
   for (const [rel, sheet, name, length] of configSecrets) {
     ex.edge("hardcoded_secret", `<redacted len=${length}>`, { file: rel, line: null, activity: `${sheet}!${name}`, activity_type: "config" },
       `config.${name}`.toLowerCase(), `credential-like value in Config ${sheet} sheet key '${name}'`, true, "config_file", "medium");
@@ -2393,7 +2477,14 @@ function extractOne(db, indexDir, p, kind = "process", origin = "download", forc
 
 // -------------------------------------------------------------------------- crawl
 
-class UipError extends Error {}
+class UipError extends Error {
+  constructor(message, doc = null) {
+    super(message);
+    const ctx = doc && isObject(doc.Context) ? doc.Context : {};
+    // Orchestrator's "folder does not exist or no access" (HTTP 400, code 1100), and plain 403s.
+    this.accessDenied = ctx.ErrorCode === "1100" || ctx.HttpStatus === 403 || /does not have access|not authori[sz]ed|forbidden/i.test(message);
+  }
+}
 
 function which(cmd) {
   const exts = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";") : [""];
@@ -2428,19 +2519,54 @@ class Uip {
     }
   }
 
+  argv(args) {
+    return [...this.cmd.slice(1), ...args, "--output", "json", ...(this.profile ? ["--profile", this.profile] : [])];
+  }
+
   run(...args) {
-    const full = [...args, "--output", "json", ...(this.profile ? ["--profile", this.profile] : [])];
-    const r = spawnSync(this.cmd[0], [...this.cmd.slice(1), ...full], { encoding: "utf8", timeout: this.timeout * 1000, maxBuffer: 1 << 28 });
+    const r = spawnSync(this.cmd[0], this.argv(args), { encoding: "utf8", timeout: this.timeout * 1000, maxBuffer: 1 << 28 });
+    return Uip.parse(args, r.error, r.stdout, r.stderr);
+  }
+
+  /** Like run, without blocking: lets a few independent calls run side by side. */
+  runAsync(...args) {
+    return new Promise((resolve, reject) => {
+      const child = spawn(this.cmd[0], this.argv(args), { stdio: ["ignore", "pipe", "pipe"] });
+      const out = [];
+      const err = [];
+      let size = 0;
+      let error = null;
+      const timer = setTimeout(() => { error = Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }); child.kill("SIGKILL"); }, this.timeout * 1000);
+      child.stdout.on("data", (b) => { size += b.length; if (size > 1 << 28) { error = new Error("output too large"); child.kill("SIGKILL"); } else out.push(b); });
+      child.stderr.on("data", (b) => { if (err.length < 64) err.push(b); });
+      child.on("error", (e) => { error = error || e; });
+      child.on("close", () => {
+        clearTimeout(timer);
+        try {
+          resolve(Uip.parse(args, error, Buffer.concat(out).toString("utf8"), Buffer.concat(err).toString("utf8")));
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+  }
+
+  static parse(args, error, stdout, stderr) {
     const label = args.slice(0, 3).join(" ");
-    if (r.error) throw new UipError(`${label}: ${r.error.code === "ETIMEDOUT" ? "timed out" : r.error.message}`);
-    const out = (r.stdout || "").trim();
+    if (error) throw new UipError(`${label}: ${error.code === "ETIMEDOUT" ? "timed out" : error.message}`);
+    const out = (stdout || "").trim();
     let doc;
     try {
       doc = out ? JSON.parse(out) : {};
     } catch {
-      throw new UipError(`${label}: non-JSON output: ${out.slice(0, 300)} ${(r.stderr || "").slice(-300)}`);
+      throw new UipError(`${label}: non-JSON output: ${out.slice(0, 300)} ${(stderr || "").slice(-300)}`);
     }
-    if (doc.Result !== "Success") throw new UipError(`${label}: ${doc.Message || doc.ErrorCode || (r.stderr || "").slice(-300)}`);
+    if (doc.Result !== "Success") {
+      // Message is generic ("Error listing assets"); the reason is in Instructions and Context.
+      const ctx = isObject(doc.Context) ? doc.Context : {};
+      const why = [doc.Message, doc.Instructions, ctx.ErrorCode && `code ${ctx.ErrorCode}`].filter((x) => x && typeof x !== "object").map(String);
+      throw new UipError(`${label}: ${why.join(": ") || doc.ErrorCode || (stderr || "").slice(-300)}`, doc);
+    }
     return doc;
   }
 
@@ -2471,17 +2597,55 @@ function scalars(d, drop = ["Argument", "Password", "Secret", "Credential", "Con
   return cut(pyDumps(keep, true), 4000);
 }
 
-function cmdCrawl(a) {
+/** Every inventory a crawl replaces. Each is marked unread when a crawl starts and read when its stage completes. */
+const CRAWL_INVENTORIES = ["process", "asset", "queue", "bucket", "trigger", "jobs"];
+
+async function pagedAsync(uip, args) {
+  const out = [];
+  for (let offset = 0; ;) {
+    const doc = await uip.runAsync(...args, "--limit", String(PAGE), "--offset", String(offset));
+    const items = doc.Data || [];
+    out.push(...items);
+    if (!(doc.Pagination || {}).HasMore || !items.length) return out;
+    offset += items.length;
+  }
+}
+
+/** The per-folder list calls for one folder: [inventory, label, uip args, row builder]. */
+function folderCalls(fk, fpath) {
+  const calls = [
+    ["asset", `assets list ${S(fpath)}`, ["or", "assets", "list", "--folder-key", fk],
+      (x) => [x.Key ?? null, fk, fpath, x.Name ?? null, x.ValueType ?? null, x.ValueScope ?? null, x.HasDefaultValue ? 1 : 0, x.Description ?? null]],
+    ["queue", `queues list ${S(fpath)}`, ["or", "queues", "list", "--folder-key", fk], (x) => [x.Key ?? null, fk, fpath, x.Name ?? null, scalars(x)]],
+    ["bucket", `buckets list ${S(fpath)}`, ["or", "buckets", "list", "--folder-key", fk], (x) => [x.Key ?? null, fk, fpath, x.Name ?? null, scalars(x)]],
+  ];
+  for (const tt of ["time", "queue", "api"]) {
+    calls.push(["trigger", `triggers list ${tt} ${S(fpath)}`, ["or", "triggers", "list", "--type", tt, "--folder-key", fk, "--all-fields"],
+      (x) => [x.Key || S(x.Id), tt, fk, fpath, x.Name ?? null, x.ReleaseName || x.ProcessName || null, x.ReleaseKey || x.ProcessKey || null, x.Enabled ? 1 : 0, scalars(x)]]);
+  }
+  return calls;
+}
+
+async function cmdCrawl(a) {
   const db = connect(a.indexDir);
   const uip = new Uip(a.uip, a.profile);
   const st = uip.run("login", "status").Data || {};
   if (st.Status !== "Logged in") {
     throw new Exit("Not logged in. A human runs `uip login` (ideally with a read-only external app); this tool never logs in by itself.");
   }
+  // A crawl that stops part way must not look finished: drop the previous finish mark, and mark every
+  // inventory unread until its own stage completes. Stage and errors are saved as the crawl goes.
+  db.run("DELETE FROM meta WHERE key IN ('crawl_finished', 'folders_locked')");
   setMeta(db, "crawl_started", now());
   setMeta(db, "crawl_tenant", `${S(st.Organization)}/${S(st.Tenant)}`);
-  db.commit();
+  for (const t of CRAWL_INVENTORIES) setMeta(db, `inventory_${t}_ok`, "0");
   const errors = [];
+  const checkpoint = (stage = null) => {
+    if (stage) setMeta(db, "crawl_stage", stage);
+    setMeta(db, "crawl_errors", pyDumps(errors.slice(-200)));
+    db.commit();
+  };
+  checkpoint("folders");
   const attempt = (label, fn) => {
     try {
       return fn();
@@ -2501,7 +2665,18 @@ function cmdCrawl(a) {
   for (const f of folderList || []) {
     folders.set(String(f.Key || "").toLowerCase(), [f.Path || f.Name || null, f.Type ?? null, f.FeedType ?? null, "folders list"]);
   }
+  // Without --all the CLI lists only the folders this account can open. One locked folder already means the
+  // per-folder inventories cannot be complete, so knowing it up front saves a call per folder and resource type.
+  let locked = null;
+  if (folderList !== null && folderList.length) {
+    const mine = attempt("folders list (accessible)", () => [...uip.paged(["or", "folders", "list"])]);
+    const can = new Set((mine || []).map((f) => String(f.Key || "").toLowerCase()).filter(Boolean));
+    if (mine !== null && (mine.length === 0 || can.size)) {
+      locked = folderList.filter((f) => !can.has(String(f.Key || "").toLowerCase())).map((f) => S(f.Path || f.Name || f.Key));
+    }
+  }
 
+  checkpoint("processes");
   log("processes...");
   const procs = attempt("processes list", () => [...uip.paged(["or", "processes", "list", "--all-folders", "--all-fields"])]);
   if (procs !== null) {
@@ -2518,33 +2693,60 @@ function cmdCrawl(a) {
   }
   setMeta(db, "inventory_process_ok", procs !== null ? "1" : "0");
   if (folderList === null) {
-    // Folder listing failed: keep every folder we knew, so their resources are still crawled and kept.
+    // Folder listing failed: keep every folder we knew, and their resource rows from the last complete crawl.
     for (const [k, p, t, ft, src] of db.rows("SELECT key, path, type, feed_type, source FROM folder")) if (!folders.has(k)) folders.set(k, [p, t, ft, src]);
   }
   db.run("DELETE FROM folder");
   for (const [k, v] of folders) db.run("INSERT OR REPLACE INTO folder VALUES (?,?,?,?,?)", k, ...v);
-  db.commit();
+  checkpoint("per-folder resources");
 
-  log(`per-folder resources across ${folders.size} folders...`);
   const staged = { asset: [], queue: [], bucket: [], trigger: [] };
   // Without a complete folder list, no per-folder inventory can be complete either.
   const ok = { asset: folderList !== null, queue: folderList !== null, bucket: folderList !== null, trigger: folderList !== null };
-  const list = (type, label, args) => {
-    const r = attempt(label, () => [...uip.paged(args)]);
-    if (r === null) ok[type] = false;
-    return r || [];
-  };
-  for (const [fk, [fpath]] of folders) {
-    for (const x of list("asset", `assets list ${S(fpath)}`, ["or", "assets", "list", "--folder-key", fk])) {
-      staged.asset.push([x.Key ?? null, fk, fpath, x.Name ?? null, x.ValueType ?? null, x.ValueScope ?? null, x.HasDefaultValue ? 1 : 0, x.Description ?? null]);
-    }
-    for (const x of list("queue", `queues list ${S(fpath)}`, ["or", "queues", "list", "--folder-key", fk])) staged.queue.push([x.Key ?? null, fk, fpath, x.Name ?? null, scalars(x)]);
-    for (const x of list("bucket", `buckets list ${S(fpath)}`, ["or", "buckets", "list", "--folder-key", fk])) staged.bucket.push([x.Key ?? null, fk, fpath, x.Name ?? null, scalars(x)]);
-    for (const tt of ["time", "queue", "api"]) {
-      for (const x of list("trigger", `triggers list ${tt} ${S(fpath)}`, ["or", "triggers", "list", "--type", tt, "--folder-key", fk, "--all-fields"])) {
-        staged.trigger.push([x.Key || S(x.Id), tt, fk, fpath, x.Name ?? null, x.ReleaseName || x.ProcessName || null, x.ReleaseKey || x.ProcessKey || null, x.Enabled ? 1 : 0, scalars(x)]);
+  const entries = [...folders];
+  if (locked && locked.length) {
+    for (const t of Object.keys(ok)) ok[t] = false;
+    setMeta(db, "folders_locked", pyDumps({ locked: locked.length, total: folderList.length, examples: locked.slice(0, 5) }));
+    log(`per-folder resources skipped: ${folderAccessText(db)}`);
+  } else if (Object.values(ok).some(Boolean) && entries.length) {
+    const workers = Math.max(1, Math.min(a.concurrency || 1, entries.length));
+    log(`per-folder resources across ${entries.length} folders (${workers} at a time)...`);
+    const results = new Array(entries.length);
+    let next = 0;
+    let done = 0;
+    const work = async () => {
+      while (next < entries.length) {
+        const i = next++;
+        const [fk, [fpath]] = entries[i];
+        const rows = { asset: [], queue: [], bucket: [], trigger: [] };
+        for (const [type, label, args, toRow] of folderCalls(fk, fpath)) {
+          if (!ok[type]) continue; // this list is already incomplete and would be thrown away
+          try {
+            for (const x of await pagedAsync(uip, args)) rows[type].push(toRow(x));
+          } catch (e) {
+            if (!(e instanceof UipError)) throw e;
+            errors.push(`${label}: ${e.message}`);
+            log(`  ! ${label}: ${e.message}`);
+            ok[type] = false;
+            if (e.accessDenied) {
+              // No other list in this folder can succeed, so none of the per-folder inventories can be complete.
+              for (const t of Object.keys(ok)) ok[t] = false;
+              setMeta(db, "folders_locked", pyDumps({ folder: S(fpath), reason: e.message.replace(/^[^:]*:\s*/, "") }));
+            }
+          }
+        }
+        results[i] = rows;
+        done++;
+        if (done % 50 === 0 || done === entries.length) {
+          log(`  ${done}/${entries.length} folders`);
+          checkpoint();
+        }
+        if (!Object.values(ok).some(Boolean)) return;
       }
-    }
+    };
+    await Promise.all(Array.from({ length: workers }, work));
+    // Rows in folder order, whichever worker finished first.
+    for (const r of results) if (r) for (const t of Object.keys(staged)) staged[t].push(...r[t]);
   }
   const tables = { asset: ["orch_asset", 8], queue: ["orch_queue", 5], bucket: ["orch_bucket", 5], trigger: ["orch_trigger", 9] };
   for (const [type, [table, n]] of Object.entries(tables)) {
@@ -2554,7 +2756,7 @@ function cmdCrawl(a) {
     }
     setMeta(db, `inventory_${type}_ok`, ok[type] ? "1" : "0");
   }
-  db.commit();
+  checkpoint("machines");
 
   log("machines...");
   const machines = attempt("machines list", () => [...uip.paged(["or", "machines", "list"])]);
@@ -2562,10 +2764,11 @@ function cmdCrawl(a) {
     db.run("DELETE FROM orch_machine");
     for (const x of machines) db.run("INSERT OR REPLACE INTO orch_machine VALUES (?,?,?,?,?)", x.Key ?? null, x.Name ?? null, x.Type ?? null, x.Scope ?? null, scalars(x));
   }
-  db.commit();
+  checkpoint("jobs");
 
   if (!a.skipJobs) crawlJobs(db, uip, a, attempt);
   else setMeta(db, "inventory_jobs_ok", "0"); // previous run counts, if any, are not from this crawl
+  checkpoint("package downloads");
 
   log("downloading deployed packages...");
   const pkgDir = indexSubdir(a.indexDir, "packages");
@@ -2595,15 +2798,36 @@ function cmdCrawl(a) {
     }
     coverage(db, pid, ver, "download", ok ? "ok" : "download_failed", ok ? "" : last);
     log(`  ${ok ? "ok " : "ERR"} ${pid}@${ver}`);
+    if (seen.size % 25 === 0) checkpoint();
   }
-  db.commit();
+  checkpoint("libraries");
 
   if (!a.skipLibraries) downloadLibraries(db, uip, pkgDir, attempt);
 
   setMeta(db, "crawl_finished", now());
-  setMeta(db, "crawl_errors", pyDumps(errors.slice(-200)));
-  db.commit();
+  checkpoint("finished");
   log(`crawl done: ${procs === null ? "unknown (list failed)" : procs.length} processes, ${folders.size} folders, ${errors.length} errors (see \`status\`).`);
+  const access = folderAccessText(db);
+  if (access) log(access);
+}
+
+/** Why the per-folder inventories were not saved, when the crawling account could not open some folders. */
+function folderAccessText(db) {
+  const r = db.one("SELECT value FROM meta WHERE key='folders_locked'");
+  if (!r) return null;
+  let v;
+  try {
+    v = JSON.parse(r[0]);
+  } catch {
+    return null;
+  }
+  const what = "Asset, queue, bucket and trigger lists were not saved, so AI-RES-001 to AI-RES-004 are skipped. " +
+    "Crawl with an account that can read these folders to enable them.";
+  if (v.locked) {
+    const ex = (v.examples || []).join(", ") + (v.locked > (v.examples || []).length ? ", …" : "");
+    return `No access to ${v.locked} of ${v.total} folders (e.g. ${ex}). ${what}`;
+  }
+  return `No access to folder ${S(v.folder)} (${S(v.reason)}). ${what}`;
 }
 
 function isoNoMs(d) {
@@ -2848,11 +3072,26 @@ function cmdAnalyze(a) {
       if (a.governanceProduct) args.push("--governance-product", a.governanceProduct);
       log(`  analyze ${pkg}@${ver}`);
       let doc;
+      let loadError = null;
       try {
-        doc = uip.run(...args);
+        // A project the analyzer could not load still comes back as Success, with one ERROR finding.
+        // Dependency restores fail intermittently, so try once more before recording the failure.
+        for (let tryNo = 0; tryNo < 2; tryNo++) {
+          doc = uip.run(...args);
+          loadError = analyzerLoadError((doc.Data || {}).Findings);
+          if (!loadError) break;
+          if (tryNo === 0) log(`    analyzer could not load the project; retrying once`);
+        }
       } catch (e) {
         if (!(e instanceof UipError)) throw e;
+        db.run("DELETE FROM analyzer_finding WHERE package_id=? AND version=?", pkg, ver);
         recordAnalyzer(db, pkg, ver, "failed", cut(e.message, 1500), a.policyFile);
+        continue;
+      }
+      if (loadError) {
+        db.run("DELETE FROM analyzer_finding WHERE package_id=? AND version=?", pkg, ver);
+        recordAnalyzer(db, pkg, ver, "failed", cut("Workflow Analyzer could not load the project, so it checked nothing " +
+          `(usually activity packages that could not be restored; check NuGet feed access): ${loadError}`, 1500), a.policyFile);
         continue;
       }
       const data = doc.Data || {};
@@ -2881,6 +3120,17 @@ function cmdAnalyze(a) {
   log("analyze done (see `status`).");
 }
 
+/** The analyzer's own load failure ("Could not load Main.xaml…"), reported as a finding with rule or code ERROR. */
+function analyzerLoadError(findings) {
+  for (const f of findings || []) {
+    if (!isObject(f)) continue;
+    const isErrorRule = [f.RuleName, f.ErrorCode].some((x) => String(x ?? "").trim().toUpperCase() === "ERROR");
+    const text = [f.Description, f.Recommendation, f.Message].filter((x) => typeof x === "string").join(" ");
+    if (isErrorRule && /could not load/i.test(text)) return text.trim();
+  }
+  return null;
+}
+
 function recordAnalyzer(db, pkg, ver, status, detail, policy) {
   db.run("INSERT OR REPLACE INTO analyzer_run VALUES (?,?,?,?,?,?,?,?,?)", pkg, ver, status, detail, null, null, null, policy || "tenant/default", now());
   db.commit();
@@ -2901,6 +3151,7 @@ const RULES = [
   ["AI-RES-002", "Info", "Asset exists, but not in the folder of the process that reads it", (db) => resourceRule(db, "asset", "folder")],
   ["AI-RES-003", "Warning", "Queue referenced in code does not exist in Orchestrator", (db) => resourceRule(db, "queue", "missing")],
   ["AI-RES-004", "Info", "Orchestrator asset not referenced by any indexed package", (db) => {
+    if (!inventoryUsable(db, "asset")) return [];
     const gaps = db.one("SELECT count(*) FROM coverage WHERE stage IN ('extract','download') AND status NOT IN ('indexed','ok')")[0];
     const dyn = db.one("SELECT count(*) FROM edge WHERE kind IN ('reads_asset','reads_credential') AND normalized='<dynamic>'")[0];
     const caveat = gaps || dyn ? `coverage gaps: ${gaps} packages unreadable, ${dyn} dynamic asset reads` : "full coverage";
@@ -2955,6 +3206,28 @@ const RULES = [
   ["AI-LNK-002", "Info", "Queue read by an automation but written by none of the indexed automations", (db) => queueHandoverRule(db, "get")],
   ["AI-GOV-001", "Critical", "Application or URL outside the restriction list", (db, ctx) => restrictionRule(db, ctx)],
 ];
+
+/** The Orchestrator data each rule needs; without it the rule is reported as skipped, not as 0 findings. */
+const RULE_NEEDS = { "AI-RES-001": "asset", "AI-RES-002": "asset", "AI-RES-003": "queue", "AI-RES-004": "asset",
+  "AI-RUN-001": "jobs", "AI-RUN-002": "jobs", "AI-LNK-001": "process", "AI-LNK-002": "process" };
+
+function skipReason(db, rid) {
+  const need = RULE_NEEDS[rid];
+  if (!need || (need === "jobs" ? jobsCurrent(db) : inventoryUsable(db, need))) return null;
+  if (!db.one("SELECT 1 FROM meta WHERE key='crawl_started'")) return "no Orchestrator crawl in this index";
+  const started = (db.one("SELECT value FROM meta WHERE key='crawl_started'") || [""])[0];
+  const finished = (db.one("SELECT value FROM meta WHERE key='crawl_finished'") || [""])[0];
+  if (!finished || finished < started) return "the last crawl did not finish";
+  const fl = db.one("SELECT value FROM meta WHERE key='folders_locked'");
+  if (fl && need !== "jobs" && need !== "process") {
+    try {
+      const v = JSON.parse(fl[0]);
+      return v.locked ? `no access to ${v.locked} of ${v.total} folders` : `no access to folder ${S(v.folder)}`;
+    } catch { /* fall through */ }
+  }
+  if (need === "jobs") return "jobs were not read by the last crawl";
+  return `the ${need} list was incomplete in the last crawl`;
+}
 
 /** Run counts come from the latest crawl's job list (not a failed or skipped one). */
 function jobsCurrent(db) {
@@ -3090,12 +3363,13 @@ function cmdReview(a) {
   }
   const counts = [];
   for (const [rid, sev, title, fn] of RULES) {
-    const rows = fn(db, ctx);
+    const skipped = skipReason(db, rid);
+    const rows = skipped ? [] : fn(db, ctx);
     for (const [pkg, ver, pkey, subject, detail, evidence] of rows) {
       db.run("INSERT INTO finding VALUES (?,?,?,?,?,?,?,?,?)", rid, sev, pkg, ver,
         pkey || (procsByPkg.get(pkg + "\u0000" + ver) || []).join(",") || null, subject, detail, evidence, ts);
     }
-    counts.push([rid, sev, title, rows.length]);
+    counts.push([rid, sev, title, rows.length, skipped]);
   }
   db.commit();
   const out = path.join(indexSubdir(a.indexDir, "reports"), `review-${ts.slice(0, 10)}.md`);
@@ -3105,7 +3379,7 @@ function cmdReview(a) {
   w.push("Generated by automation-index from the index database. Every row cites the file, line or " +
     "Orchestrator object it came from. Nothing in this report was written by a language model.\n\n");
   w.push(coverageText(db) + "\n\n## Findings by rule\n\n| Rule | Severity | Finding | Count |\n|---|---|---|---|\n");
-  for (const [rid, sev, title, c] of counts) w.push(`| ${rid} | ${sev} | ${title} | ${c} |\n`);
+  for (const [rid, sev, title, c, skipped] of counts) w.push(`| ${rid} | ${sev} | ${title} | ${skipped ? `skipped: ${md(skipped)}` : c} |\n`);
   for (const [rid, sev, title, c] of counts) {
     if (!c) continue;
     w.push(`\n## ${rid} — ${title} (${sev}, ${c})\n\n| Package | Process | Subject | Detail | Evidence |\n|---|---|---|---|---|\n`);
@@ -3125,11 +3399,27 @@ function cmdReview(a) {
 
 // -------------------------------------------------------------------------- cards
 
+/** Warnings that change how every count below must be read: an unfinished crawl, folders the crawl could not open. */
+function crawlWarnings(db) {
+  const meta = (k) => (db.one("SELECT value FROM meta WHERE key=?", k) || [null])[0];
+  const out = [];
+  const started = meta("crawl_started");
+  const finished = meta("crawl_finished");
+  if (started && (!finished || finished < started)) {
+    out.push(`**Crawl started ${started} did not finish** (stopped during: ${meta("crawl_stage") || "unknown"}). ` +
+      "Orchestrator data may be partial or from an earlier crawl; checks that need it are skipped.");
+  }
+  const access = folderAccessText(db);
+  if (access) out.push(access);
+  return out;
+}
+
 function coverageText(db) {
   const q = (sql) => db.one(sql)[0];
   const ext = "SELECT count(*) FROM coverage WHERE stage='extract' AND status";
   const lines = [
     "## Coverage", "",
+    ...crawlWarnings(db).map((w) => `> ${w}\n`),
     `- Processes in Orchestrator: ${q("SELECT count(*) FROM process")}`,
     `- Packages indexed from source: ${q(ext + "='indexed'")}`,
     `- Packages without sources (compiled only): ${q(ext + "='compiled_only'")}`,
@@ -3253,10 +3543,15 @@ function cardFor(db, pkg, ver, proc = null) {
   const s = db.one("SELECT model, text, source_sha256, written_at, review FROM ai_summary WHERE package_id=? AND version=?", pkg, ver);
   if (s) {
     const stale = s[2] !== get("sha256");
-    const checked = (String(s[4] || "").match(/\bSUPPORTED\b/g) || []).length;
+    let checked = 0;
+    try {
+      checked = new Set(reviewRows(String(s[4] || "")).map((r) => claimKey(r.claim))).size;
+    } catch { /* stored before reviews were parsed */ }
     out.push(`## AI summary (non-authoritative${stale ? "; STALE — package changed since" : ""})\n`);
-    out.push(`_Written by ${S(s[0])} on ${S(s[3])}; ${checked} claims checked against the index before it was stored. Verify against the facts above before relying on it._\n`);
-    out.push(String(s[1]).trim() + "\n");
+    out.push(`_Written by ${plainMarkdown(s[0])} on ${S(s[3])}. Review supplied by the model: ${checked} claims, evidence locations checked by automation-index. ` +
+      "No person has checked it. Verify against the facts above before relying on it._\n");
+    for (const line of splitlines(String(s[1]).trim())) out.push(line.trim() ? `> ${plainMarkdown(line)}` : ">");
+    out.push("");
   }
   out.push("## Provenance\n");
   for (const [stg, stt, det] of db.rows("SELECT stage, status, detail FROM coverage WHERE package_id=? AND version=?", pkg, ver)) {
@@ -3327,6 +3622,23 @@ function cmdQuery(a) {
   if (!fs.existsSync(file)) throw new Exit(`No index at ${file}.`);
   const sql = a.sql !== "-" ? a.sql : fs.readFileSync(0, "utf8");
   checkReadOnlySql(sql);
+  if (a.timeout > 0) {
+    // node:sqlite cannot interrupt a running statement (not even from a worker), so the statement runs in a
+    // child process, which is killed at the deadline. The SQL goes on stdin, never through a shell.
+    const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--index-dir", a.indexDir, "query", "-",
+      "--format", a.format, "--limit", String(a.limit ?? 0), "--timeout", "0"],
+    { input: sql, encoding: "utf8", timeout: a.timeout * 1000, killSignal: "SIGKILL", maxBuffer: 1 << 30 });
+    if (r.error && r.error.code === "ETIMEDOUT") {
+      throw new Exit(`query stopped after ${a.timeout} s. --limit bounds the rows printed, not the work before them (counts, ` +
+        "sorts, DISTINCT, joins). Filter on an indexed column (edge.kind, edge.normalized, package_id and version), check every " +
+        "join has its ON condition, or raise --timeout.");
+    }
+    if (r.error) throw r.error;
+    process.stdout.write(r.stdout || "");
+    process.stderr.write(r.stderr || "");
+    if (r.status) throw new Exit("");
+    return;
+  }
   const db = new DB(file, { readOnly: true });
   const st = db.db.prepare(sql);
   let cols = typeof st.columns === "function" ? st.columns().map((c) => c.name) : null;
@@ -3411,14 +3723,120 @@ function cmdStatus(a) {
   }
 }
 
-/** A review lists every claim of the summary with a verdict (SUPPORTED, UNSUPPORTED, CONTRADICTED) and its
- * evidence. A summary is stored only when every claim is SUPPORTED: the second pass tries to disprove the first. */
-function checkReview(text) {
-  const bad = (text.match(/\b(UNSUPPORTED|CONTRADICTED)\b/g) || []).length;
-  const good = (text.match(/\bSUPPORTED\b/g) || []).length - (text.match(/\bUNSUPPORTED\b/g) || []).length;
-  if (bad) throw new Exit(`review lists ${bad} claim(s) as UNSUPPORTED or CONTRADICTED: remove or correct them in the summary, review again, then store it.`);
-  if (good < 1) throw new Exit("review lists no SUPPORTED claims: check each claim of the summary against the index (see references/summary-review.md).");
-  return good;
+const VERDICTS = new Set(["SUPPORTED", "UNSUPPORTED", "CONTRADICTED"]);
+const SUMMARY_MAX_CHARS = 2000;
+const REVIEW_MAX_ROWS = 60;
+const EVIDENCE_FILE_RE = /(?:^|[\s,;(\[])((?:[^\s,;()\[\]`'"|]+[\/\\])*[^\s,;()\[\]`'"|\/\\]+\.(?:xaml|cs|json|xlsx|vb|ps1|py|js|md|txt|config))(?::(\d+))?/gi;
+
+/** Cells of one Markdown table row; "\|" stays inside its cell. */
+function tableCells(line) {
+  let t = line.trim();
+  if (t.startsWith("|")) t = t.slice(1);
+  if (t.endsWith("|") && !t.endsWith("\\|")) t = t.slice(0, -1);
+  const cells = [];
+  let cur = "";
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] === "\\" && t[i + 1] === "|") { cur += "|"; i++; } else if (t[i] === "|") { cells.push(cur.trim()); cur = ""; } else cur += t[i];
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+/** Text compared between a summary sentence and a claim: case, Markdown emphasis, spacing and end punctuation ignored. */
+function claimKey(s) {
+  return String(s).replace(/[*_`~>#]/g, "").replace(/\s+/g, " ").trim().replace(/[.!?;:,]+$/, "").toLowerCase();
+}
+
+/** The sentences of a summary, list markers removed. */
+function summarySentences(text) {
+  const out = [];
+  for (const line of splitlines(text)) {
+    const l = line.trim().replace(/^(?:[-*+]|\d+[.)])\s+/, "");
+    if (!l) continue;
+    for (const sen of l.split(/(?<=[.!?])\s+(?=\S)/)) if (claimKey(sen)) out.push(sen.trim());
+  }
+  return out;
+}
+
+/** The `| Claim | Verdict | Evidence |` table of a review. */
+function reviewRows(text) {
+  const lines = splitlines(text);
+  const head = lines.findIndex((l) => {
+    if (!l.trim().startsWith("|")) return false;
+    const c = tableCells(l).map(claimKey);
+    return c[0] === "claim" && c[1] === "verdict" && c[2] === "evidence";
+  });
+  if (head < 0) throw new Exit("review has no `| Claim | Verdict | Evidence |` table (see references/summary-review.md).");
+  if (!/^\s*\|?\s*:?-{3,}/.test(lines[head + 1] || "")) throw new Exit(`review line ${head + 2}: expected the table's |---|---|---| separator.`);
+  const rows = [];
+  for (let i = head + 2; i < lines.length && lines[i].trim().startsWith("|"); i++) {
+    const [claim = "", verdict = "", evidence = ""] = tableCells(lines[i]);
+    rows.push({ line: i + 1, claim, verdict: claimKey(verdict).toUpperCase(), evidence });
+  }
+  return rows;
+}
+
+/**
+ * A review lists every sentence of the summary as a claim, with a verdict and its evidence. The summary is stored
+ * only when every claim is SUPPORTED, every sentence was reviewed, and every file:line the evidence cites exists in
+ * the package (or a library it uses). The verdicts themselves are the model's: this checks the review's shape and
+ * its evidence locations, not its reasoning.
+ */
+function checkReview(db, indexDir, pkg, ver, summary, review) {
+  if (!summary.trim()) throw new Exit("the summary is empty.");
+  if (Array.from(summary).length > SUMMARY_MAX_CHARS) throw new Exit(`the summary is longer than ${SUMMARY_MAX_CHARS} characters: keep it to 3-5 lines.`);
+  if (!review.toLowerCase().includes(`${pkg}@${ver}`.toLowerCase())) {
+    throw new Exit(`the review does not name ${pkg}@${ver}: start it with "Review of ${pkg}@${ver}" (see references/summary-review.md).`);
+  }
+  const rows = reviewRows(review);
+  if (!rows.length) throw new Exit("the review table has no rows.");
+  if (rows.length > REVIEW_MAX_ROWS) throw new Exit(`the review has more than ${REVIEW_MAX_ROWS} rows.`);
+  for (const r of rows) {
+    if (!claimKey(r.claim)) throw new Exit(`review line ${r.line}: the claim is empty.`);
+    if (!VERDICTS.has(r.verdict)) throw new Exit(`review line ${r.line}: unknown verdict '${r.verdict}'; use SUPPORTED, UNSUPPORTED or CONTRADICTED.`);
+    if (r.verdict !== "SUPPORTED") throw new Exit(`review line ${r.line}: claim marked ${r.verdict}: remove or correct it in the summary, review again, then store it.`);
+    if (!r.evidence.trim()) throw new Exit(`review line ${r.line}: no evidence for a SUPPORTED claim.`);
+  }
+  // Every sentence of the summary must be one of the claims that were checked.
+  const claims = rows.map((r) => claimKey(r.claim));
+  const missing = summarySentences(summary).filter((sen) => !claims.some((c) => c.includes(claimKey(sen))));
+  if (missing.length) {
+    throw new Exit(`${missing.length} sentence(s) of the summary are not claims in the review, for example: "${cut(missing[0], 160)}". ` +
+      "Copy each sentence of the summary into the Claim column, then check it.");
+  }
+  // Evidence locations must exist: in the package itself, or in a library it uses.
+  const roots = [pkg + "\u0000" + ver, ...db.rows("SELECT DISTINCT package_id, version FROM v_edge_all WHERE root_package_id=? AND root_version=?", pkg, ver)
+    .map((r) => r[0] + "\u0000" + r[1])];
+  const dirs = [...new Set(roots)].map((k) => packageRoot(db, indexDir, ...k.split("\u0000"))).filter((d) => d && fs.existsSync(d));
+  const names = new Set(db.rows("SELECT name FROM sqlite_master WHERE type IN ('table','view')").map((r) => r[0].toLowerCase()));
+  for (const [k] of db.rows("SELECT DISTINCT kind FROM edge")) names.add(String(k).toLowerCase());
+  const lineCount = new Map();
+  for (const r of rows) {
+    let cited = 0;
+    for (const m of r.evidence.matchAll(EVIDENCE_FILE_RE)) {
+      const rel = m[1].replaceAll("\\", "/").replace(/^\.\//, "");
+      const ln = m[2] ? parseInt(m[2], 10) : null;
+      let found = false;
+      for (const d of dirs) {
+        const full = insideFile(d, rel);
+        if (!full) continue;
+        if (!lineCount.has(full)) lineCount.set(full, splitlines(fs.readFileSync(full, "utf8")).length);
+        if (ln === null || (ln >= 1 && ln <= lineCount.get(full))) { found = true; break; }
+      }
+      if (!found) throw new Exit(`review line ${r.line}: evidence ${m[1]}${ln ? ":" + ln : ""} does not exist in ${pkg}@${ver} or the libraries it uses.`);
+      cited++;
+    }
+    const namesIndex = (r.evidence.toLowerCase().match(/[a-z]+(?:_[a-z0-9]+)+/g) || []).some((w) => names.has(w));
+    if (!cited && !namesIndex) {
+      throw new Exit(`review line ${r.line}: the evidence cites no file:line and no index table, view or edge kind (such as orch_trigger or uses_queue).`);
+    }
+  }
+  return new Set(claims).size;
+}
+
+/** Model-written text, shown as plain text: no headings, links, HTML, comments or code fences of its own. */
+function plainMarkdown(s) {
+  return String(s).replace(/<!--|-->/g, "").replace(/[\\`*_[\]#|<>~]/g, (c) => "\\" + c).replace(/\s+/g, " ").trim();
 }
 
 function cmdSummary(a) {
@@ -3434,11 +3852,15 @@ function cmdSummary(a) {
   if (!k) throw new Exit("package not in index");
   const text = fs.readFileSync(a.file, "utf8");
   const review = fs.readFileSync(a.review, "utf8");
-  const n = checkReview(review);
+  const prev = db.one("SELECT review, source_sha256 FROM ai_summary WHERE package_id=? AND version=?", a.package, a.version);
+  if (prev && prev[0] === review && prev[1] !== k[0]) {
+    throw new Exit("this review was written before the package changed: review the summary again against the current package.");
+  }
+  const n = checkReview(db, a.indexDir, a.package, a.version, text, review);
   db.run("INSERT OR REPLACE INTO ai_summary (package_id, version, model, text, source_sha256, written_at, review, reviewed_at) VALUES (?,?,?,?,?,?,?,?)",
     a.package, a.version, a.model, text, k[0], now(), review, now());
   db.commit();
-  console.log(`stored (labelled non-authoritative; ${n} claims checked)`);
+  console.log(`stored (labelled non-authoritative; review supplied by the model: ${n} claims, evidence locations checked)`);
 }
 
 // ---------------------------------------------------------------------------- export
@@ -3892,7 +4314,7 @@ const RULE_HELP = {
   "AI-SRC-002": "The target is built at runtime, so the index cannot name it.",
   "AI-SRC-003": "The file is not well-formed XML.",
   "AI-WA-001": "Workflow Analyzer errors on exactly the package that is deployed.",
-  "AI-WA-002": "Workflow Analyzer could not run, usually a Windows project on another platform.",
+  "AI-WA-002": "Workflow Analyzer could not run: usually a Windows project on another platform, or a project whose activity packages could not be restored.",
   "AI-DOC-001": "No PDD, SDD, README or agent context file in the package. Documentation may live elsewhere.",
   "AI-LNK-001": "Written by an automation, read by none of the indexed ones: a broken handover, or read outside UiPath.",
   "AI-LNK-002": "Read by an automation, written by none of the indexed ones: fed from outside UiPath or by an automation not indexed.",
@@ -4047,6 +4469,7 @@ const COMMANDS = {
       "max-jobs": { type: "string", default: String(200 * 1000), int: true, help: "stop reading jobs after this many" },
       "skip-jobs": { type: "boolean" }, "skip-libraries": { type: "boolean" },
       "resolve-identities": { type: "boolean", help: "one `jobs get` per distinct identity to read the Orchestrator robot identity" },
+      concurrency: { type: "string", default: "4", int: true, help: "per-folder list calls run side by side (default 4)" },
     },
   },
   extract: {
@@ -4079,7 +4502,8 @@ const COMMANDS = {
     help: "read-only SQL",
     fn: cmdQuery,
     positional: "sql",
-    options: { format: { type: "string", default: "table", choices: ["table", "json", "csv"] }, limit: { type: "string", default: "500", int: true } },
+    options: { format: { type: "string", default: "table", choices: ["table", "json", "csv"] }, limit: { type: "string", default: "500", int: true },
+      timeout: { type: "string", default: "60", int: true, help: "stop the query after this many seconds; 0 for no limit (default 60)" } },
   },
   status: { help: "coverage report", fn: cmdStatus, options: {} },
   summary: {
@@ -4190,10 +4614,10 @@ export { parseXml, iterNodes, scrub, dbTarget, resolveVersion, normHost, normApp
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) try {
   const a = parseCli(process.argv.slice(2));
-  a.fn(a);
+  await a.fn(a);
 } catch (e) {
   if (e instanceof Exit) {
-    process.stderr.write(e.message + "\n");
+    if (e.message) process.stderr.write(e.message + "\n");
     process.exit(1);
   }
   process.stderr.write(`error: ${e && e.message ? e.message : e}\n`);

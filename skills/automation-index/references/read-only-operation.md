@@ -8,6 +8,7 @@ These are the only `uip` commands in `scripts/automation-index.mjs`. All of them
 |---|---|
 | `uip login status` | Confirm a session exists. The indexer never logs in |
 | `uip or folders list --all` | Folder tree |
+| `uip or folders list` | Folders the crawling account can open. Compared with the full tree, it shows locked folders before any per-folder call |
 | `uip or processes list --all-folders --all-fields` | Deployed processes, package versions, feed ids |
 | `uip or assets list --folder-key K` | Asset names, types and scope. Not values |
 | `uip or queues list`, `uip or buckets list`, `uip or triggers list --type T`, `uip or machines list` | Resource inventory |
@@ -47,4 +48,8 @@ The script refuses to write through symbolic links inside `INDEX_DIR` (`src/`, `
 
 ## When a crawl partly fails
 
-Each inventory (processes, assets, queues, buckets, triggers, jobs) is replaced only when all of its list calls succeed. On a failure the previous rows stay, `status` lists the error, and `meta.inventory_<type>_ok = 0` makes the review rules that depend on it skip themselves rather than report everything as missing.
+Each inventory (processes, assets, queues, buckets, triggers, jobs) is replaced only when all of its list calls succeed. On a failure the previous rows stay, `status` lists the error with the CLI's reason, and `meta.inventory_<type>_ok = 0` makes the review rules that depend on it skip themselves rather than report everything as missing. The review report lists those rules as `skipped:` with the reason, not as 0.
+
+When the account cannot open some folders, the per-folder stage is skipped (one locked folder already makes those lists incomplete). `crawl`, `status`, the review report and `INDEX.md` say how many folders were locked and which rules that switched off.
+
+A crawl that is stopped part way is never mistaken for a finished one. Each crawl clears the previous finish time and marks every inventory unread when it starts, and saves its stage and errors as it goes. `status`, the review report and `INDEX.md` then open with "Crawl started T did not finish (stopped during: STAGE)", and the checks that need its data are skipped.

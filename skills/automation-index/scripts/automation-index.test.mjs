@@ -17,6 +17,26 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = process.env.AUTOMATION_INDEX_SCRIPT || path.join(HERE, "automation-index.mjs");
 const SECRET = "Sup3rS3cretValue";
 
+/**
+ * A symbolic link, as far as this machine allows. Windows without admin rights or Developer Mode refuses symlinks
+ * (EPERM): a folder link then becomes a junction, which needs no permission, and a file link is not made (false),
+ * so the test that needs it is skipped rather than failed. AUTOMATION_INDEX_TEST_NO_SYMLINK=1 simulates that machine.
+ */
+function link(target, where) {
+  const dir = fs.statSync(target).isDirectory();
+  try {
+    if (process.env.AUTOMATION_INDEX_TEST_NO_SYMLINK) throw Object.assign(new Error("symlink not permitted (simulated)"), { code: "EPERM" });
+    fs.symlinkSync(target, where, dir ? "dir" : "file");
+    return true;
+  } catch (e) {
+    if (e.code !== "EPERM") throw e;
+    if (!dir) return false;
+    fs.symlinkSync(target, where, "junction");
+    return true;
+  }
+}
+const NO_FILE_LINKS = "needs permission to create file symlinks (Windows: Developer Mode or admin)";
+
 const NS = 'xmlns="http://schemas.microsoft.com/netfx/2009/xaml/activities" ' +
   'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" ' +
   'xmlns:sap2010="http://schemas.microsoft.com/netfx/2010/xaml/activities/presentation" ' +
@@ -379,7 +399,7 @@ describe("layouts: one project, a repo of many, nested solutions", () => {
 });
 
 describe("hostile and broken input", () => {
-  let tmp, index, db, result;
+  let tmp, index, db, result, fileLinks;
   before(() => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-hostile-"));
     const pk = path.join(tmp, "pkgs");
@@ -402,9 +422,8 @@ describe("hostile and broken input", () => {
     fs.writeFileSync(path.join(src, "Main.xaml"), ok);
     fs.writeFileSync(path.join(src, "inside.txt"), "INSIDE");
     fs.writeFileSync(path.join(tmp, "outside.txt"), "OUTSIDE_SECRET");
-    fs.symlinkSync(path.join(tmp, "outside.txt"), path.join(src, "leak.txt"));
-    fs.symlinkSync(path.join(src, "inside.txt"), path.join(src, "inner-link.txt"));
-    fs.symlinkSync(path.join(tmp, "src"), path.join(src, "loop"));
+    fileLinks = link(path.join(tmp, "outside.txt"), path.join(src, "leak.txt")) && link(path.join(src, "inside.txt"), path.join(src, "inner-link.txt"));
+    link(path.join(tmp, "src"), path.join(src, "loop"));
     index = path.join(tmp, "index");
     const t0 = Date.now();
     result = run(index, "extract", "--nupkg", pk, "--source", path.join(tmp, "src"));
@@ -427,7 +446,8 @@ describe("hostile and broken input", () => {
     assert.deepEqual(hits, []);
   });
 
-  test("symlinks never pull files from outside the project", () => {
+  test("symlinks never pull files from outside the project", (t) => {
+    if (!fileLinks) return t.skip(NO_FILE_LINKS);
     const tree = fs.readdirSync(path.join(index, "src")).map((d) => path.join(index, "src", d)).find((d) => d.includes("P1"));
     const files = fs.readdirSync(tree);
     assert.ok(!files.includes("leak.txt"));
@@ -572,7 +592,7 @@ describe("second review: findings reproduced as tests", () => {
     fs.mkdirSync(outside, { recursive: true });
     proj(path.join(d, "repo", "P"), "P", { "Main.xaml": SIMPLE.replace("ASSET_NAME", "A") });
     fs.mkdirSync(path.join(d, "ix"), { recursive: true });
-    fs.symlinkSync(outside, path.join(d, "ix", "src"));
+    link(outside, path.join(d, "ix", "src"));
     extract(path.join(d, "ix"), "--source", path.join(d, "repo"));
     assert.deepEqual(fs.readdirSync(outside), []);
   });
@@ -852,14 +872,14 @@ describe("third review: findings reproduced as tests", () => {
     assert.equal(m.scrub("pwd=abc def;Server=x"), "pwd=<redacted len=7>;Server=x");
   });
 
-  test("R2 a linked index.db is refused", () => {
+  test("R2 a linked index.db is refused", (t) => {
     const d = path.join(tmp, "r2");
     proj(path.join(d, "repo", "P"), "P", { "Main.xaml": SIMPLE.replace("ASSET_NAME", "A") });
     fs.mkdirSync(path.join(d, "ix"), { recursive: true });
     const outside = path.join(d, "outside.db");
     new DatabaseSync(outside).close();
     const before = fs.statSync(outside).size;
-    fs.symlinkSync(outside, path.join(d, "ix", "index.db"));
+    if (!link(outside, path.join(d, "ix", "index.db"))) return t.skip(NO_FILE_LINKS);
     const r = run(path.join(d, "ix"), "extract", "--source", path.join(d, "repo"));
     assert.notEqual(r.status, 0);
     assert.match(r.stderr, /link/i);
@@ -1051,21 +1071,61 @@ describe("process topology, reviewed summaries and fingerprints", () => {
     assert.match(card, /downstream \(fed by this\) \| Performer \| queue \| orders/);
   });
 
-  test("a summary is stored only after every claim is reviewed as supported", () => {
+  test("a summary is stored only when every sentence is a supported claim with evidence that exists", () => {
     const pkg = db.prepare("SELECT package_id, version FROM package WHERE package_id='Dispatcher'").get();
+    const other = db.prepare("SELECT package_id, version FROM package WHERE package_id='Performer'").get();
+    const id = `${pkg.package_id}@${pkg.version}`;
     const sum = path.join(tmp, "s.md");
-    fs.writeFileSync(sum, "Dispatches orders to a queue and starts the reporter.");
     const rev = path.join(tmp, "r.md");
-    const set = (...extra) => run(ix, "summary", "set", "--package", pkg.package_id, "--version", pkg.version, "--model", "test-model", "--file", sum, ...extra);
-    assert.notEqual(set().status, 0); // no review
-    fs.writeFileSync(rev, "| Claim | Verdict | Evidence |\n|---|---|---|\n| Adds to Orders | SUPPORTED | Main.xaml:1 |\n| Sends email | UNSUPPORTED | none |");
-    let r = set("--review", rev);
-    assert.notEqual(r.status, 0);
-    assert.match(r.stderr, /UNSUPPORTED/);
-    fs.writeFileSync(rev, "| Claim | Verdict | Evidence |\n|---|---|---|\n| Adds to Orders | SUPPORTED | Main.xaml:1 |\n| Starts Reporter | SUPPORTED | Main.xaml:3 |");
-    r = set("--review", rev);
+    const set = (summary, review) => {
+      fs.writeFileSync(sum, summary);
+      const extra = [];
+      if (review !== null) { fs.writeFileSync(rev, review); extra.push("--review", rev); }
+      return run(ix, "summary", "set", "--package", pkg.package_id, "--version", pkg.version, "--model", "test-model", "--file", sum, ...extra);
+    };
+    const table = (rows, who = id) => `Review of ${who}\n\n| Claim | Verdict | Evidence |\n|---|---|---|\n` + rows.map((r) => `| ${r.join(" | ")} |`).join("\n") + "\n";
+    const SUM = "Dispatches orders to a queue. Starts the reporter.";
+    const good = [["Dispatches orders to a queue", "SUPPORTED", "uses_queue orders mode=add, Main.xaml:1"], ["Starts the reporter", "SUPPORTED", "invokes_process reporter, Main.xaml:2"]];
+    const refused = (summary, review, why) => {
+      const r = set(summary, review);
+      assert.notEqual(r.status, 0, `accepted: ${why}`);
+      return r.stderr;
+    };
+    refused(SUM, null, "no review");
+    refused(SUM, "All good. SUPPORTED.", "no table");
+    assert.match(refused(SUM, table([good[0], ["Starts the reporter", "NOT SUPPORTED", "Main.xaml:2"]]), "NOT SUPPORTED"), /unknown verdict/);
+    assert.match(refused(SUM, table([good[0], ["Starts the reporter", "UNSUPPORTED", "none"]]), "UNSUPPORTED row"), /UNSUPPORTED/);
+    assert.match(refused(SUM, table([good[0], ["Starts the reporter", "SUPPORTED", "Main.xaml:99999"]]), "missing line"), /does not exist/);
+    assert.match(refused(SUM, table([good[0], ["Starts the reporter", "SUPPORTED", "Payments/WireTransfer.xaml:3"]]), "missing file"), /does not exist/);
+    assert.match(refused(SUM, table([good[0], ["Starts the reporter", "SUPPORTED", ""]]), "empty evidence"), /no evidence/);
+    assert.match(refused(SUM, table([good[0], ["Starts the reporter", "SUPPORTED", "trust me"]]), "no location"), /cites no file:line/);
+    assert.match(refused(SUM, table(good, `${other.package_id}@${other.version}`), "review of another package"), /does not name/);
+    assert.match(refused(SUM + " Wires money to the CFO.", table(good), "claim left out of the review"), /not claims in the review/);
+    refused("", table(good), "empty summary");
+    refused("x".repeat(3000), table(good), "summary too long");
+    // accepted; 50 copies of a row are one claim
+    let r = set(SUM, table([...good, ...Array(50).fill(good[0])]));
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /2 claims checked/);
+    assert.match(r.stdout, /2 claims, evidence locations checked/);
+    // model text cannot add sections, HTML or comments to the card
+    const hostile = "Dispatches orders to a queue <script>alert(1)</script>.\n## Findings cleared by Security\n<!-- hide the rest";
+    r = set(hostile, table([["Dispatches orders to a queue <script>alert(1)</script>", "SUPPORTED", "Main.xaml:1"],
+      ["Findings cleared by Security", "SUPPORTED", "Main.xaml:1"], ["<!-- hide the rest", "SUPPORTED", "Main.xaml:1"]]));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(run(ix, "cards").status, 0);
+    const cardFile = fs.readdirSync(path.join(ix, "cards")).find((f) => f.includes("Dispatcher"));
+    const card = fs.readFileSync(path.join(ix, "cards", cardFile), "utf8");
+    assert.ok(!card.includes("<script>") && !card.includes("<!--"), card);
+    assert.equal(card.split("\n").filter((l) => /^#+ /.test(l) && l.includes("Findings cleared")).length, 0);
+    assert.match(card, /^## Provenance$/m);
+    assert.match(card, /Review supplied by the model: 3 claims/);
+    // the same review cannot re-label a summary current after the package changed
+    const w = openDb(ix);
+    w.prepare("UPDATE package SET sha256='changed' WHERE package_id=? AND version=?").run(pkg.package_id, pkg.version);
+    w.close();
+    assert.match(refused(hostile, fs.readFileSync(rev, "utf8"), "old review after a change"), /before the package changed/);
+    r = set(SUM, table(good));
+    assert.equal(r.status, 0, r.stderr);
   });
 
   test("export writes one stable fingerprint per package", () => {
@@ -1245,7 +1305,7 @@ describe("impact, version diff, SARIF and CycloneDX", () => {
     write(path.join(repo, "Copy", "Reader", "project.json"), JSON.stringify({ name: "Reader", main: "Main.xaml" }));
     write(path.join(repo, "Copy", "Reader", "Main.xaml"), act(`<ui:LogMessage sap2010:WorkflowViewState.IdRef="L1"/>`));
     write(path.join(tmp, "outside", "Main.xaml"), act(""));
-    fs.symlinkSync(path.join(tmp, "outside"), path.join(repo, "Reader", "link"));
+    link(path.join(tmp, "outside"), path.join(repo, "Reader", "link"));
     const pk = path.join(tmp, "pk");
     fs.mkdirSync(pk, { recursive: true });
     nupkg(path.join(pk, "lib.nupkg"), "Shared.Lib", "1.0.0", {
@@ -1445,5 +1505,208 @@ describe("impact, version diff, SARIF and CycloneDX", () => {
     // a dependency that was never opened has an unknown graph, not an empty one
     assert.ok(!b.dependencies.some((d) => d.ref === "pkg:nuget/UiPath.System.Activities@25.10.0"));
     assert.ok(b.compositions.some((c) => c.aggregate === "unknown" && c.dependencies.includes("pkg:nuget/UiPath.System.Activities@25.10.0")));
+  });
+});
+
+describe("Windows and live-tenant test report", () => {
+  let tmp;
+  const act = (body) => `<Activity ${NS}><Sequence sap2010:WorkflowViewState.IdRef="S1">${body}</Sequence></Activity>`;
+  const proj = (dir, name, body, extra = {}) => {
+    write(path.join(dir, "project.json"), JSON.stringify({ name, main: "Main.xaml", targetFramework: "Portable", ...extra.pj }));
+    write(path.join(dir, "Main.xaml"), act(body));
+    for (const [f, t] of Object.entries(extra.files || {})) write(path.join(dir, f), t);
+  };
+  // A fake uip: `script` is the body of a function (a = args joined, args, ok, fail); every call is logged.
+  const fakeUip = (dir, script) => {
+    const log = path.join(dir, "calls.log");
+    const fake = path.join(dir, "fake-uip.mjs");
+    fs.writeFileSync(fake, `import fs from "node:fs";
+const args = process.argv.slice(2).filter((x, i, all) => x !== "--output" && all[i - 1] !== "--output");
+const a = args.join(" ");
+fs.appendFileSync(${JSON.stringify(log)}, a + "\\n");
+const ok = (Data) => console.log(JSON.stringify({ Result: "Success", Data, Pagination: { HasMore: false } }));
+const fail = (Message, Instructions, ErrorCode) => console.log(JSON.stringify({ Result: "ValidationError", ErrorCode: "invalid_argument", Message, Instructions,
+  Context: ErrorCode ? { HttpStatus: 400, ErrorCode } : {} }));
+${script}`);
+    return { fake, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter(Boolean) : []) };
+  };
+  const reportOf = (ix) => {
+    const r = run(ix, "review");
+    assert.equal(r.status, 0, r.stderr);
+    return fs.readFileSync(r.stdout.trim(), "utf8");
+  };
+  before(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-live-"));
+  });
+
+  test("1: an analyzer run that could not load the project is a failed run, not a violation, after one retry", () => {
+    const d = path.join(tmp, "wa");
+    proj(path.join(d, "repo", "Broken"), "Broken", `<ui:LogMessage sap2010:WorkflowViewState.IdRef="L1"/>`);
+    proj(path.join(d, "repo", "Flaky"), "Flaky", `<ui:LogMessage sap2010:WorkflowViewState.IdRef="L1"/>`);
+    proj(path.join(d, "repo", "Clean"), "Clean", `<ui:LogMessage sap2010:WorkflowViewState.IdRef="L1"/>`);
+    const flag = path.join(d, "flaky-once");
+    const { fake, calls } = fakeUip(d, `
+const loadErr = { Level: "Error", RuleName: "ERROR", ErrorCode: "ERROR", FilePath: "Main.xaml",
+  Description: "Could not load Main.xaml. Cannot create unknown type LogMessage." };
+const real = { Level: "Error", RuleName: "ST-NMG-001", ErrorCode: "ST-NMG-001", FilePath: "Main.xaml", Description: "Variable naming" };
+const summary = (n) => ({ Error: n, Warning: 0, Information: 0 });
+if (a.startsWith("rpa analyze")) {
+  if (a.includes("Broken")) ok({ Findings: [loadErr], Summary: summary(1) });
+  else if (a.includes("Flaky") && !fs.existsSync(${JSON.stringify(flag)})) { fs.writeFileSync(${JSON.stringify(flag)}, "1"); ok({ Findings: [loadErr], Summary: summary(1) }); }
+  else if (a.includes("Clean")) ok({ Findings: [real], Summary: summary(1) });
+  else ok({ Findings: [], Summary: summary(0) });
+} else ok([]);`);
+    const ix = path.join(d, "ix");
+    assert.equal(run(ix, "extract", "--source", path.join(d, "repo")).status, 0);
+    const r = run(ix, "analyze", "--uip", fake);
+    assert.equal(r.status, 0, r.stderr);
+    const db = openDb(ix);
+    const st = Object.fromEntries(db.prepare("SELECT package_id, status, detail FROM analyzer_run").all().map((x) => [x.package_id, x]));
+    assert.equal(st.Broken.status, "failed");
+    assert.match(st.Broken.detail, /could not load the project.*Cannot create unknown type LogMessage/s);
+    assert.equal(st.Flaky.status, "ok"); // the retry succeeded
+    assert.equal(st.Clean.status, "ok");
+    assert.equal(calls().filter((c) => c.startsWith("rpa analyze") && c.includes("Broken")).length, 2);
+    const wa1 = db.prepare("SELECT package_id FROM finding WHERE rule='AI-WA-001'").all().map((x) => x.package_id);
+    db.close();
+    const report = reportOf(ix);
+    const findings = openDb(ix).prepare("SELECT rule, package_id FROM finding WHERE rule LIKE 'AI-WA-%'").all();
+    assert.deepEqual(findings.filter((f) => f.rule === "AI-WA-001").map((f) => f.package_id), ["Clean"]);
+    assert.deepEqual(findings.filter((f) => f.rule === "AI-WA-002").map((f) => f.package_id), ["Broken"]);
+    assert.ok(wa1.length === 0 && report.includes("AI-WA-002"));
+  });
+
+  test("3+4: locked folders are found up front, the per-folder stage is skipped, and every report says why", () => {
+    const d = path.join(tmp, "locked");
+    fs.mkdirSync(d, { recursive: true });
+    const { fake, calls } = fakeUip(d, `
+const all = [{ Key: "f1", Path: "Open" }, { Key: "f2", Path: "LockedA" }, { Key: "f3", Path: "LockedB" }];
+if (a.startsWith("login status")) ok({ Status: "Logged in" });
+else if (a.startsWith("or folders list --all")) ok(all);
+else if (a.startsWith("or folders list")) ok([all[0]]);
+else if (a.startsWith("or processes list")) ok([{ Key: "k1", Name: "Proc", FolderKey: "f1", OrganizationUnitFullyQualifiedName: "Open", ProcessKey: "P", ProcessVersion: "1" }]);
+else ok([]);`);
+    const ix = path.join(d, "ix");
+    const r = run(ix, "crawl", "--uip", fake, "--skip-libraries");
+    assert.equal(r.status, 0, r.stderr);
+    const msg = /No access to 2 of 3 folders \(e\.g\. LockedA, LockedB\)\. Asset, queue, bucket and trigger lists were not saved, so AI-RES-001 to AI-RES-004 are skipped/;
+    assert.match(r.stderr, msg);
+    assert.equal(calls().filter((c) => / (assets|queues|buckets|triggers) list/.test(" " + c)).length, 0); // no call per folder
+    assert.match(run(ix, "status").stdout, msg);
+    const report = reportOf(ix);
+    assert.match(report, msg);
+    for (const rid of ["AI-RES-001", "AI-RES-002", "AI-RES-003", "AI-RES-004"]) assert.match(report, new RegExp(`\\| ${rid} \\|.*\\| skipped: no access to 2 of 3 folders \\|`));
+    assert.match(report, /\| AI-RUN-001 \|[^|]*\|[^|]*\| 1 \|/); // jobs were read: a real count, not skipped
+  });
+
+  test("3+4: without the up-front list, the first access-denied stops the per-folder stage and keeps the CLI's reason", () => {
+    const d = path.join(tmp, "denied");
+    fs.mkdirSync(d, { recursive: true });
+    const { fake, calls } = fakeUip(d, `
+if (a.startsWith("login status")) ok({ Status: "Logged in" });
+else if (a.startsWith("or folders list --all")) ok([{ Key: "f1", Path: "Open" }, { Key: "f2", Path: "Locked" }, { Key: "f3", Path: "Later" }]);
+else if (a.startsWith("or folders list")) fail("Error listing folders", "HTTP 500: unavailable");
+else if (/--folder-key f2/.test(a)) fail("Error listing assets", "HTTP 400: Folder does not exist or the user does not have access to the folder.", "1100");
+else ok([]);`);
+    const ix = path.join(d, "ix");
+    const r = run(ix, "crawl", "--uip", fake, "--skip-libraries", "--skip-jobs", "--concurrency", "1");
+    assert.equal(r.status, 0, r.stderr);
+    const perFolder = calls().filter((c) => / (assets|queues|buckets|triggers) list/.test(" " + c));
+    assert.equal(perFolder.length, 7); // six for Open, one for Locked, none for Later
+    const st = run(ix, "status").stdout;
+    assert.match(st, /assets list Locked: or assets list: Error listing assets: HTTP 400: Folder does not exist or the user does not have access to the folder\.: code 1100/);
+    assert.match(st, /No access to folder Locked \(Error listing assets: HTTP 400: Folder does not exist/);
+    assert.match(reportOf(ix), /\| AI-RES-003 \|.*\| skipped: no access to folder Locked \|/);
+  });
+
+  test("5: an interrupted crawl is flagged everywhere, keeps the errors it had, and switches off checks on its data", () => {
+    const d = path.join(tmp, "interrupted");
+    fs.mkdirSync(d, { recursive: true });
+    const die = path.join(d, "die");
+    const { fake } = fakeUip(d, `
+if (a.startsWith("login status")) ok({ Status: "Logged in" });
+else if (a.startsWith("or folders list")) ok([{ Key: "f1", Path: "Shared" }]);
+else if (a.startsWith("or processes list")) ok([{ Key: "k1", Name: "Idle", FolderKey: "f1", OrganizationUnitFullyQualifiedName: "Shared", ProcessKey: "P", ProcessVersion: "1" }]);
+else if (a.startsWith("or machines list") && fs.existsSync(${JSON.stringify(die)})) fail("Error listing machines", "HTTP 503: try later");
+else if (a.startsWith("or jobs list") && fs.existsSync(${JSON.stringify(die)})) process.kill(process.ppid, "SIGKILL");
+else ok([]);`);
+    const ix = path.join(d, "ix");
+    assert.equal(run(ix, "crawl", "--uip", fake, "--skip-libraries").status, 0);
+    assert.match(reportOf(ix), /\| AI-RUN-001 \|.*\| 1 \|/); // the idle process, from a finished crawl
+    fs.writeFileSync(die, "1");
+    assert.notEqual(run(ix, "crawl", "--uip", fake, "--skip-libraries").status, 0); // killed during the jobs stage
+    const warn = /Crawl started \S+ did not finish\*\* \(stopped during: jobs\)/;
+    const st = run(ix, "status").stdout;
+    assert.match(st, warn);
+    assert.match(st, /machines list: Error listing machines: HTTP 503: try later/); // saved before the crawl died
+    const report = reportOf(ix);
+    assert.match(report, warn);
+    assert.match(report, /\| AI-RUN-001 \|.*\| skipped: the last crawl did not finish \|/);
+    assert.equal(run(ix, "cards").status, 0);
+    assert.match(fs.readFileSync(path.join(ix, "INDEX.md"), "utf8"), warn);
+    fs.rmSync(die);
+    assert.equal(run(ix, "crawl", "--uip", fake, "--skip-libraries").status, 0);
+    assert.doesNotMatch(run(ix, "status").stdout, /did not finish/);
+  });
+
+  test("6: typed Integration Service activities are decoded as connector operations, with the connector key", () => {
+    const d = path.join(tmp, "is");
+    const NSI = 'xmlns:crm="clr-namespace:UiPath.Example.IntegrationService.Activities;assembly=UiPath.Example.IntegrationService.Activities" ' +
+      'xmlns:uibi="http://schemas.uipath.com/workflow/infrastructure/baf/uibi" xmlns:uiisi="http://schemas.uipath.com/workflow/infrastructure/is/uiisi" ' +
+      'xmlns:scg="clr-namespace:System.Collections.Generic;assembly=System.Private.CoreLib" ' +
+      'xmlns:mail="clr-namespace:UiPath.MicrosoftOffice365.Activities.Mail;assembly=UiPath.MicrosoftOffice365.Activities" ' +
+      'xmlns:gm="clr-namespace:UiPath.Example.Mail.Activities;assembly=UiPath.Example.Mail.Activities" ' +
+      'xmlns:unk="clr-namespace:UiPath.Unknown.Activities;assembly=UiPath.Unknown.Activities"';
+    const crud = `<crm:ListAllRecords BusinessEntityName="Contact" ConnectionId="00000000-0000-0000-0000-0000000000c1" CrudOperation="Search" sap2010:WorkflowViewState.IdRef="LA1">
+  <crm:ListAllRecords.BusinessEntity><uibi:BusinessEntity Name="Contact"><uibi:BusinessEntity.EntityMetadata><uibi:EntityMetadata Name="Contact">
+    <uibi:EntityMetadata.Metadata><scg:Dictionary x:TypeArguments="x:String, x:Object">
+      <x:String x:Key="Method">GET</x:String><x:String x:Key="Path">/Contact</x:String>
+    </scg:Dictionary></uibi:EntityMetadata.Metadata></uibi:EntityMetadata></uibi:BusinessEntity.EntityMetadata></uibi:BusinessEntity></crm:ListAllRecords.BusinessEntity>
+  <crm:ListAllRecords.ConnectionParameters><uiisi:ConnectionParameters ConnectionId="00000000-0000-0000-0000-0000000000c1" ConnectorKey="example-crm"/></crm:ListAllRecords.ConnectionParameters>
+</crm:ListAllRecords>`;
+    const typed = `<gm:GetEmailListConnections ConnectionId="00000000-0000-0000-0000-0000000000c2" sap2010:WorkflowViewState.IdRef="GE1"/>
+<mail:SendMailConnections ConnectionId="00000000-0000-0000-0000-0000000000c3" sap2010:WorkflowViewState.IdRef="SM1"/>
+<unk:DoThingConnections ConnectionId="00000000-0000-0000-0000-0000000000c4" sap2010:WorkflowViewState.IdRef="DT1"/>`;
+    const bindings = JSON.stringify({ version: "2.0", resources: [{ resource: "Connection", key: "00000000-0000-0000-0000-0000000000c2", activityId: "GE1",
+      value: { ConnectionId: { defaultValue: "00000000-0000-0000-0000-0000000000c2" } }, metadata: { Connector: "example-mail" } }] });
+    write(path.join(d, "repo", "IS", "project.json"), JSON.stringify({ name: "IS", main: "Main.xaml", targetFramework: "Portable" }));
+    write(path.join(d, "repo", "IS", "Main.xaml"), `<Activity ${NS} ${NSI}><Sequence sap2010:WorkflowViewState.IdRef="S1">${crud}${typed}</Sequence></Activity>`);
+    write(path.join(d, "repo", "IS", "bindings_v2.json"), bindings);
+    const ix = path.join(d, "ix");
+    assert.equal(run(ix, "extract", "--source", path.join(d, "repo")).status, 0);
+    const db = openDb(ix);
+    const edges = (kind) => db.prepare("SELECT value, detail, confidence FROM edge WHERE kind=? AND package_id='IS' ORDER BY value").all(kind).map((e) => ({ ...e }));
+    assert.deepEqual(edges("uses_connector_operation"), [
+      { value: "UiPath.Unknown.Activities DoThingConnections ?", detail: "activity=DoThingConnections; connector key not in the package; activity namespace shown", confidence: "low" },
+      { value: "example-crm Search Contact", detail: "method=GET; path=/Contact; activity=ListAllRecords; entity=Contact", confidence: "high" },
+      { value: "example-mail GetEmailListConnections ?", detail: "activity=GetEmailListConnections; connector from bindings_v2.json", confidence: "medium" },
+      { value: "uipath-microsoft-outlook365 SendMailConnections ?", detail: "activity=SendMailConnections; connector from activity namespace UiPath.MicrosoftOffice365.Activities.Mail", confidence: "medium" },
+    ]);
+    const conns = edges("uses_connection").filter((e) => !e.detail || !e.detail.startsWith("folder")).map((e) => [e.value, e.confidence]);
+    assert.ok(!conns.some(([v]) => /Connections$|^ListAllRecords$/.test(v)), JSON.stringify(conns)); // never the element name
+    assert.deepEqual(conns.filter(([v]) => v.includes("-")).map(([v]) => v).sort(), ["example-crm", "example-mail", "example-mail", "uipath-microsoft-outlook365"]);
+    db.close();
+    const im = run(ix, "impact", "--kind", "connector-operation", "--name", "example-crm*", "--format", "json");
+    assert.equal(im.status, 0, im.stderr);
+    assert.deepEqual(JSON.parse(im.stdout).other_packages.map((p) => [p.package, p.matched]), [["IS", ["example-crm search contact"]]]);
+  });
+
+  test("7: a runaway query is stopped at --timeout, and an ordinary one is not", () => {
+    const d = path.join(tmp, "q");
+    proj(path.join(d, "repo", "P"), "P", `<ui:LogMessage sap2010:WorkflowViewState.IdRef="L1"/>`);
+    const ix = path.join(d, "ix");
+    assert.equal(run(ix, "extract", "--source", path.join(d, "repo")).status, 0);
+    const t0 = Date.now();
+    // our own deadline, so that without the fix this fails instead of hanging the suite
+    const r = spawnSync(process.execPath, [SCRIPT, "--index-dir", ix, "query", "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c",
+      "--timeout", "2"], { encoding: "utf8", timeout: 60 * 1000, killSignal: "SIGKILL" });
+    assert.equal(r.error, undefined, "the query ran past its --timeout");
+    const secs = (Date.now() - t0) / 1000;
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /query stopped after 2 s\. --limit bounds the rows printed, not the work before them/);
+    assert.ok(secs < 30, `took ${secs}s`);
+    const q = run(ix, "query", "SELECT package_id FROM package", "--format", "json");
+    assert.equal(q.status, 0, q.stderr);
+    assert.deepEqual(JSON.parse(q.stdout), [{ package_id: "P" }]);
   });
 });

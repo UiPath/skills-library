@@ -2,6 +2,8 @@
 
 The `review` command clears the `finding` table and rebuilds it from the index. Each run writes `INDEX_DIR/reports/review-DATE.md`. Every row carries the evidence it came from. No language model is involved.
 
+Rules that need Orchestrator data (AI-RES-001 to AI-RES-004, AI-RUN-001, AI-RUN-002, AI-LNK-001, AI-LNK-002) are listed as `skipped: REASON` in the report, not as 0, when that data is missing or incomplete: no crawl in this index, a crawl that did not finish, folders the account could not open, or a list that failed.
+
 | Rule | Severity | Finding | Read it as |
 |---|---|---|---|
 | AI-COV-001 | Warning | Package could not be read from source | Coverage gap: compiled-only, unsupported type, or download failure. Facts for it are partial |
@@ -18,7 +20,7 @@ The `review` command clears the `finding` table and rebuilds it from the index. 
 | AI-SRC-002 | Info | Target resolved only at runtime | One row per package and kind (dynamic URL, asset, queue or process name), with a count and the first occurrence |
 | AI-SRC-003 | Warning | Workflow file could not be parsed | Malformed XML |
 | AI-WA-001 | Warning | Workflow Analyzer errors in the deployed package | From `uip rpa analyze` against the tenant's published policy or the supplied policy file. Reported verbatim |
-| AI-WA-002 | Info | Workflow Analyzer could not run on this package | Usually a Windows-target project on a non-Windows host |
+| AI-WA-002 | Info | Workflow Analyzer could not run on this package | Usually a Windows-target project on a non-Windows host, or a project the analyzer could not load because its activity packages were not restored. The analyzer reports that as success with one `ERROR` finding; the index records it as a failed run after one retry, not as a violation |
 | AI-DOC-001 | Info | Deployed automation ships no project documentation | No PDD, SDD, README or agent context file in the package; stock framework documents do not count. Documentation may live elsewhere (wiki, document store), so read it as "not in the package" |
 | AI-LNK-001 | Info | Queue written by an automation but read by none of the indexed automations | A broken handover, or a queue read outside UiPath, through a dynamic name, or by a package that could not be read. The detail gives the count of packages not fully read |
 | AI-LNK-002 | Info | Queue read by an automation but written by none of the indexed automations | Items fed from outside UiPath (API, other systems) or by an automation that is not indexed |

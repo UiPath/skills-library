@@ -46,7 +46,7 @@ Platform and CoE teams with hundreds of automations get questions like these: wh
 - **Libraries indexed from source** pass their facts to the projects that depend on them, when the exact pinned version is not indexed.
 - **Agent, Flow, BPMN, app and API-workflow projects** (no `project.json`) are listed in `status` as unsupported, not skipped silently.
 
-If an index already exists, run `status` first and reuse it. Re-crawl only when the user needs current data. Check `crawl_finished` in the status output.
+If an index already exists, run `status` first and reuse it. Re-crawl only when the user needs current data. Check `crawl finished` in the status output. If `status` opens with a warning that a crawl did not finish, or that the account could not open some folders, repeat that warning in your answer: the checks it names were skipped, and their counts are not zeros.
 
 ### Step 2: Crawl Orchestrator
 
@@ -55,6 +55,8 @@ node SKILL_DIR/scripts/automation-index.mjs --index-dir INDEX_DIR crawl --jobs-d
 ```
 
 This reads folders, processes, assets (names only), queues, buckets, triggers, machines and jobs from the last 90 days. It then downloads the deployed version of each package from that process's own feed, plus the custom libraries those packages pin. Expected output ends with `crawl done: N processes, M folders, E errors`. If E is not 0, run `status` and read the crawl errors before you go on. Reading many jobs is slow; `--max-jobs` caps it, and the cap is recorded.
+
+The crawl first compares the folders the account can open with all folders in the tenant. If any are locked, the asset, queue, bucket and trigger lists cannot be complete, so it skips that stage, says how many folders were locked, and the review marks AI-RES-001 to AI-RES-004 as skipped. On fully readable tenants the per-folder calls run four at a time (`--concurrency N`) with progress every 50 folders.
 
 ### Step 3: Extract
 
@@ -116,15 +118,15 @@ Shape of an answer: the result, the SQL that produced it, evidence for the top r
 
 ### Step 8 (optional): Summaries
 
-When asked to describe what an automation does, read its card, its source tree and the documents it ships (the card's Documentation section: PDDs, SDDs, READMEs; read PDFs directly) and write 3–5 lines. Documents are author-written intent: use them for purpose and context, never to add or change a fact, and check every claim against the index. Then review them as a sceptic would: split them into claims and try to disprove each one against the index, following [references/summary-review.md](references/summary-review.md). Correct or drop every claim that is not supported, and store the summary with its review:
+When asked to describe what an automation does, read its card, its source tree and the documents it ships (the card's Documentation section: PDDs, SDDs, READMEs; read PDFs directly) and write 3–5 lines. Documents are author-written intent: use them for purpose and context, never to add or change a fact, and check every claim against the index. Then review them as a sceptic would: copy each sentence into the review as a claim and try to disprove it against the index, following [references/summary-review.md](references/summary-review.md). Correct or drop every claim that is not supported, and store the summary with its review:
 
 ```bash
 node SKILL_DIR/scripts/automation-index.mjs --index-dir INDEX_DIR summary set --package ID --version V --model MODEL_NAME --file summary.md --review review.md
 ```
 
-`summary set` refuses a summary without a review, or with any claim marked `UNSUPPORTED` or `CONTRADICTED`.
+`summary set` refuses a summary unless the review names the package, every sentence of the summary is a claim in the review table, every claim is `SUPPORTED` with evidence, and every `file:line` the evidence cites exists in the package or a library it uses. It cannot check the reasoning behind a verdict, so the card says the review was supplied by the model.
 
-Cards show the summary under "AI summary (non-authoritative)" with the number of claims checked, and mark it stale when the package changes.
+Cards show the summary as plain quoted text under "AI summary (non-authoritative)" with the number of claims reviewed, and mark it stale when the package changes. A stale summary needs a new review: the old one is refused.
 
 ### Step 9 (optional): Hand the index to another tool
 
@@ -193,6 +195,12 @@ Result: violations with evidence, plus the packages that could not be analyzed a
 
 **Symptom:** an asset shows as missing (AI-RES-001) but exists.
 **Cause:** the crawling account cannot see that folder. **Solution:** check the account's folder access before reporting it as missing.
+
+**Symptom:** AI-WA-002 says the analyzer could not load the project.
+**Cause:** `uip rpa analyze` could not restore the project's activity packages, so it checked nothing (it still reports success). **Solution:** check NuGet feed access from the machine running `analyze`, then run `analyze --force` again.
+
+**Error:** `query stopped after N s`.
+**Cause:** the statement does more work than `--limit` bounds: a count, sort or DISTINCT over a large join, or a join missing its condition. **Solution:** filter on an indexed column (`edge.kind`, `edge.normalized`, `package_id` and `version`), or raise `--timeout`.
 
 **Error:** `query is read-only: ... is not allowed` or `query runs exactly one statement`.
 **Cause:** `query` accepts one `SELECT`, `WITH`, `VALUES`, `EXPLAIN` or read-only `PRAGMA` statement. **Solution:** this is by design; the index changes only through the script's commands.

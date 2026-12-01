@@ -3,8 +3,10 @@
 The index is one SQLite file, `INDEX_DIR/index.db`. Query it only with the `query` command, which opens it read-only. For change impact and version comparisons, try `impact` and `diff` first ([formats.md](formats.md)). They run the joins below and report what they cannot see.
 
 ```bash
-node SKILL_DIR/scripts/automation-index.mjs --index-dir INDEX_DIR query "SELECT ..." [--format table|json|csv] [--limit N]
+node SKILL_DIR/scripts/automation-index.mjs --index-dir INDEX_DIR query "SELECT ..." [--format table|json|csv] [--limit N] [--timeout SECONDS]
 ```
+
+`--limit` (default 500) bounds the rows printed, not the work SQLite does before the first row: a `count(*)`, `ORDER BY` or `DISTINCT` over a large join still reads all of it, and a join missing its `ON` condition can run for hours. `--timeout` (default 60 seconds, `0` for none) stops such a statement. Filter on an indexed column first: `edge (kind, normalized)`, `edge (package_id, version, kind, normalized)`, and `package_id, version` on the per-package tables.
 
 ## Tables
 
@@ -48,7 +50,7 @@ node SKILL_DIR/scripts/automation-index.mjs --index-dir INDEX_DIR query "SELECT 
 | `finding` | review findings: `rule`, `severity`, `subject`, `detail`, `evidence`, `process_key` |
 | `ai_summary` | summaries written by an agent: `model`, `text`, `source_sha256`, and the claim-by-claim `review` they passed. Non-authoritative. |
 | `process_link` | links between deployed processes: `from_key`, `to_key`, `via` (`queue` or `process`), `resource`, evidence on both sides. Rebuilt each time the index is opened |
-| `meta` | `crawl_finished`, `crawl_tenant`, `jobs_window_days`, `jobs_truncated`, `crawl_errors`, `inventory_<type>_ok`, `schema_version`, tool versions |
+| `meta` | `crawl_started`, `crawl_finished` (cleared when a crawl starts), `crawl_stage`, `crawl_tenant`, `folders_locked`, `jobs_window_days`, `jobs_truncated`, `crawl_errors` (saved as the crawl goes), `inventory_<type>_ok`, `schema_version`, tool versions |
 
 ## The `edge` table
 
