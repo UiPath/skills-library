@@ -3139,7 +3139,7 @@ else ok([]);`);
     set({ procs: [proc("k1", "f1", "East", "feed-y")], folderFeed: {}, route: {}, down: ["feed-y"], directDown: false }); // moved to Y, which fails
     crawl();
     assert.equal(cov("download"), "download_failed");
-    assert.ok(!fs.readdirSync(path.join(ix, "packages")).some((f) => f.startsWith("P@")), "X's copy is not kept for Y");
+    assert.ok(!fs.readdirSync(path.join(ix, "packages")).some((f) => f.startsWith("pkg__P@")), "X's copy is not kept for Y");
     assert.equal(cov("extract"), "stale");
     assert.ok(calls().some((c) => c.startsWith("or packages list --folder-key f1")));
   });
@@ -3772,10 +3772,10 @@ describe("full review, fourteenth pass", () => {
     assert.equal(run(ix2, "status").status, 1);
   });
 
-  test("--index-dir and export --out are used as the file system resolves them", () => {
+  test("--index-dir and export --out are used as the file system resolves them", (t) => {
     const real = path.join(tmp, "real");
     fs.mkdirSync(path.join(real, "inner"), { recursive: true });
-    fs.symlinkSync(path.join(real, "inner"), path.join(tmp, "lnk"));
+    if (!link(path.join(real, "inner"), path.join(tmp, "lnk"))) return;
     // tmp/lnk/.. is real/, not tmp/
     const viaLink = path.join(tmp, "lnk") + "/../ix";
     assert.equal(spawnSync(process.execPath, [SCRIPT, "--index-dir", viaLink, "extract", "--source", path.join(tmp, "src")], { encoding: "utf8", timeout: 120 * 1000 }).status, 0);
@@ -3816,7 +3816,7 @@ describe("full review, fourteenth pass", () => {
     fs.rmSync(path.join(ix, "src", `${tree}.partial-12345`), { recursive: true });
     const outside = path.join(tmp, "outside-secret.txt");
     fs.writeFileSync(outside, "outside");
-    fs.symlinkSync(outside, path.join(ix, "src", tree, "linked.txt"));
+    if (!link(outside, path.join(ix, "src", tree, "linked.txt"))) return; // needs file links (Windows: Developer Mode)
     const log = path.join(tmp, "analyze.log");
     const fake = path.join(tmp, "fake-analyze.mjs");
     fs.writeFileSync(fake, `import fs from "node:fs";
@@ -3854,5 +3854,124 @@ else ok([]);`);
     const db = openDb(ix);
     assert.equal(db.prepare("SELECT status FROM coverage WHERE package_id='P' AND stage='download'").get().status, "download_failed");
     db.close();
+  });
+});
+
+describe("full review, fifteenth pass", () => {
+  let tmp;
+  const act = `<Activity ${NS}><Sequence sap2010:WorkflowViewState.IdRef="S1"/></Activity>`;
+  const pj = (id, extra = {}) => JSON.stringify({ name: id, main: "Main.xaml", ...extra });
+  before(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-pass15-"));
+    write(path.join(tmp, "src", "A", "project.json"), pj("A"));
+    write(path.join(tmp, "src", "A", "Main.xaml"), act);
+  });
+
+  test("export: a trailing separator is refused; a zero-byte hard-linked index.db is refused", () => {
+    const ix = path.join(tmp, "ix");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    const victim = path.join(tmp, "NOTES.md");
+    fs.writeFileSync(victim, "my notes");
+    assert.equal(run(ix, "export", "--out", victim + "/").status, 1);
+    assert.equal(fs.readFileSync(victim, "utf8"), "my notes");
+    const hl = path.join(tmp, "hl");
+    fs.mkdirSync(hl);
+    fs.writeFileSync(path.join(tmp, "shared-empty.db"), "");
+    fs.linkSync(path.join(tmp, "shared-empty.db"), path.join(hl, "index.db"));
+    assert.equal(run(hl, "extract", "--source", path.join(tmp, "src")).status, 1);
+    assert.equal(fs.statSync(path.join(tmp, "shared-empty.db")).size, 0);
+  });
+
+  test("review: a linked reports folder or a misspelt restriction file stops it before findings change", (t) => {
+    const ix = path.join(tmp, "rev");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    const w = openDb(ix);
+    w.prepare("INSERT INTO finding (rule, severity, subject) VALUES ('AI-KEEP', 'Info', 'kept')").run();
+    w.close();
+    const bad = path.join(tmp, "restrictions.json");
+    fs.writeFileSync(bad, JSON.stringify({ applications: ["app.exe"] })); // a list where an object belongs
+    const r = run(ix, "review", "--restrictions", bad);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /'applications' must be an object/);
+    const elsewhere = path.join(tmp, "elsewhere-reports");
+    fs.mkdirSync(elsewhere);
+    if (fs.existsSync(path.join(ix, "reports"))) fs.rmSync(path.join(ix, "reports"), { recursive: true });
+    if (!link(elsewhere, path.join(ix, "reports"))) return t.skip("needs folder links");
+    assert.equal(run(ix, "review").status, 1);
+    const db = openDb(ix);
+    assert.equal(db.prepare("SELECT count(*) n FROM finding WHERE rule='AI-KEEP'").get().n, 1);
+    db.close();
+  });
+
+  test("cards: a suffixed name that is already taken is not reused", async () => {
+    const { createHash } = await import("node:crypto");
+    const ix = path.join(tmp, "cards3");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    const suffix = createHash("sha1").update("K3\u00000", "utf8").digest("hex").slice(0, 8);
+    const w = openDb(ix);
+    const ins = w.prepare("INSERT INTO process VALUES (?,?,?,?,'A','source:src/A','Process',NULL,NULL,1,0,NULL,'[]',NULL,NULL)");
+    ins.run("K1", "B__C", "f1", "A"); // A__B__C.md
+    ins.run("K2", `B__C_${suffix}`, "f2", "A"); // already holds the name K3's first suffix would give
+    ins.run("K3", "C", "f3", "A__B"); // clashes with K1, and its first suffixed name is K2's
+    w.close();
+    assert.equal(run(ix, "cards").status, 0);
+    const names = fs.readFileSync(path.join(ix, "cards", ".cards-written"), "utf8").split("\n").filter(Boolean);
+    assert.equal(new Set(names.map((n) => n.toLowerCase())).size, names.length, names.join());
+  });
+
+  test("downloads: two packages never share a cache file; a truncated library is not kept", () => {
+    const d = path.join(tmp, "dl");
+    fs.mkdirSync(d);
+    const P = path.join(d, "a.nupkg"), Q = path.join(d, "b.nupkg");
+    nupkg(P, "lib__P", "1", { "project.json": pj("lib__P", { dependencies: { Lib: "[1.0.0]" } }), "Main.xaml": act });
+    nupkg(Q, "pkg__lib__P", "1", { "project.json": pj("pkg__lib__P"), "Main.xaml": act });
+    const fake = path.join(d, "fake.mjs");
+    fs.writeFileSync(fake, `import fs from "node:fs";
+const args = process.argv.slice(2).filter((x, i, all) => x !== "--output" && all[i - 1] !== "--output");
+const a = args.join(" ");
+const ok = (Data) => console.log(JSON.stringify({ Result: "Success", Data, Pagination: { HasMore: false } }));
+if (a.startsWith("login status")) ok({ Status: "Logged in" });
+else if (a.startsWith("or folders list")) ok([{ Key: "f1", Path: "East" }]);
+else if (a.startsWith("or processes list")) ok([
+  { Key: "k1", Name: "One", FolderKey: "f1", OrganizationUnitFullyQualifiedName: "East", ProcessKey: "lib__P", ProcessVersion: "1", FeedId: "x" },
+  { Key: "k2", Name: "Two", FolderKey: "f1", OrganizationUnitFullyQualifiedName: "East", ProcessKey: "pkg__lib__P", ProcessVersion: "1", FeedId: "x" }]);
+else if (a.startsWith("or packages download")) { fs.copyFileSync(a.includes("pkg__lib__P:") ? ${JSON.stringify(Q)} : ${JSON.stringify(P)}, args[args.indexOf("-d") + 1]); ok({ FeedId: "x" }); }
+else if (a.startsWith("or libraries download")) { fs.writeFileSync(args[args.indexOf("-d") + 1], Buffer.concat([Buffer.from("PK"), Buffer.alloc(30)])); ok({}); } // truncated
+else ok([]);`);
+    const ix = path.join(d, "ix");
+    assert.equal(run(ix, "crawl", "--uip", fake, "--skip-jobs").status, 0);
+    const files = fs.readdirSync(path.join(ix, "packages"));
+    assert.equal(files.filter((f) => f.startsWith("pkg__")).length, 2, files.join());
+    assert.equal(files.filter((f) => f.startsWith("lib__")).length, 0, files.join()); // the truncated library was not kept
+    const db = openDb(ix);
+    assert.equal(db.prepare("SELECT status FROM coverage WHERE package_id='Lib' AND stage='download'").get().status, "download_failed");
+    db.close();
+  });
+
+  test("a crawl of another tenant changes nothing; a lock note in another format is left alone", () => {
+    const d = path.join(tmp, "tn");
+    fs.mkdirSync(d);
+    const state = path.join(d, "login.json");
+    const fake = path.join(d, "fake.mjs");
+    fs.writeFileSync(fake, `import fs from "node:fs";
+const a = process.argv.slice(2).filter((x, i, all) => x !== "--output" && all[i - 1] !== "--output").join(" ");
+const ok = (Data) => console.log(JSON.stringify({ Result: "Success", Data, Pagination: { HasMore: false } }));
+if (a.startsWith("login status")) ok(JSON.parse(fs.readFileSync(${JSON.stringify(state)}, "utf8"))); else ok([]);`);
+    const ix = path.join(d, "ix");
+    fs.writeFileSync(state, JSON.stringify({ Status: "Logged in", Organization: "O", Tenant: "T1", TenantId: "t-1" }));
+    assert.equal(run(ix, "crawl", "--uip", fake, "--skip-libraries", "--skip-jobs").status, 0);
+    const w = openDb(ix);
+    w.prepare("UPDATE meta SET value='an-earlier-revision' WHERE key='schema_digest'").run();
+    w.close();
+    fs.writeFileSync(path.join(ix, "index.lock.info"), "someone's note");
+    fs.writeFileSync(state, JSON.stringify({ Status: "Logged in", Organization: "O", Tenant: "T2", TenantId: "t-2" }));
+    assert.equal(run(ix, "crawl", "--uip", fake, "--skip-libraries", "--skip-jobs").status, 1);
+    const db = openDb(ix);
+    assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_digest'").get().value, "an-earlier-revision"); // not upgraded
+    db.close();
+    assert.equal(fs.readFileSync(path.join(ix, "index.lock.info"), "utf8"), "someone's note");
+    fs.writeFileSync(state, JSON.stringify({ Status: "Logged in", Organization: "O", Tenant: "T1", TenantId: "t-1" }));
+    assert.equal(run(ix, "review").status, 0); // a run in this tool's own index leaves someone's note at that name alone
+    assert.equal(fs.readFileSync(path.join(ix, "index.lock.info"), "utf8"), "someone's note");
   });
 });

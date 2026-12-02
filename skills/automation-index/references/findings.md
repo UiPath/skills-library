@@ -40,6 +40,7 @@ This is a static approximation of the Automation Ops App/Url restriction rules. 
 ```
 
 - Patterns are shell globs, case-insensitive. Applications are matched on the executable name. URLs are matched on the host and on the full URL.
+- A file not in this shape (an unknown section or list, a list where an object belongs) is refused before the review starts, so a typo never passes as "nothing restricted".
 - `deny` always wins. When `allow` is present, anything not matching it is reported. Leave `allow` out to check against the deny list only.
 - Dynamic values are not checked. Count them with `SELECT count(*) FROM edge WHERE kind IN ('targets_url','calls_api','uses_application') AND normalized='<dynamic>'` and report the number next to the result.
 
