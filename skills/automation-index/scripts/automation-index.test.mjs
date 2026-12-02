@@ -3713,6 +3713,15 @@ describe("full review, eleventh pass", () => {
     assert.equal(run(busy, "status").status, 1);
     assert.equal(run(busy, "extract", "--source", path.join(tmp, "src")).status, 1);
     assert.equal(fs.readFileSync(path.join(busy, "index.lock.info"), "utf8"), "someone's text"); // nothing written before refusing
+    const foreign = path.join(tmp, "foreign");
+    fs.mkdirSync(foreign);
+    const fdb = new DatabaseSync(path.join(foreign, "index.db"));
+    fdb.exec("CREATE TABLE catalog (id INTEGER)");
+    fdb.close();
+    fs.writeFileSync(path.join(foreign, "index.lock.info"), "someone's text");
+    assert.equal(run(foreign, "extract", "--source", path.join(tmp, "src")).status, 1);
+    assert.equal(fs.readFileSync(path.join(foreign, "index.lock.info"), "utf8"), "someone's text");
+    assert.ok(!fs.existsSync(path.join(foreign, "index.lock")));
     const chk = new DatabaseSync(path.join(busy, "index.db"));
     assert.equal(chk.prepare("SELECT count(*) n FROM sqlite_master").get().n, 0);
     chk.close();

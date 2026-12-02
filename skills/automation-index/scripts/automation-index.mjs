@@ -621,6 +621,16 @@ function lockIndex(indexDir, cmd) {
   } catch { /* the note is only for messages */ }
 }
 
+/** Is this SQLite connection an automation-index index: this tool's metadata, core tables and key columns? */
+function isOwnIndexDb(conn) {
+  const tables = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
+  if (!["meta", "package", "edge", "coverage"].every((t) => tables.includes(t))) return false;
+  const meta = (k) => String((conn.prepare("SELECT value FROM meta WHERE key=?").get(k) || {}).value ?? "");
+  const cols = (t) => conn.prepare("SELECT name FROM pragma_table_info(?)").all(t).map((r) => r.name);
+  return /^\d+\.\d+\.\d+$/.test(meta("tool_version")) && /^\d+$/.test(meta("schema_version")) &&
+    ["package_id", "version"].every((c) => cols("package").includes(c) && cols("edge").includes(c));
+}
+
 /** A new index is set up only in a folder that holds nothing else (or cannot be listed: then not at all). */
 function newIndexFolderCheck(indexDir) {
   let other = [];
@@ -645,13 +655,18 @@ function connect(indexDir, { create = false, lock = null } = {}) {
   fs.mkdirSync(indexDir, { recursive: true });
   // A database with no schema yet is about to be set up: the folder is checked before anything (the lock note
   // included) is written in it.
+  // The same goes for a database that is someone else's: both are found read-only, before any lock file is written.
   if (fst && fst.size > 0) {
-    let empty = false;
+    let empty = false, foreign = false;
     try {
       const peek = new DatabaseSync(file, { readOnly: true });
-      try { empty = !peek.prepare("SELECT 1 FROM sqlite_master WHERE substr(name, 1, 7) <> 'sqlite_' LIMIT 1").get(); } finally { peek.close(); }
+      try {
+        empty = !peek.prepare("SELECT 1 FROM sqlite_master WHERE substr(name, 1, 7) <> 'sqlite_' LIMIT 1").get();
+        if (!empty) foreign = !isOwnIndexDb(peek);
+      } finally { peek.close(); }
     } catch { /* not readable as SQLite: refused below as not an index */ }
     if (empty) newIndexFolderCheck(indexDir);
+    if (foreign) throw new Exit(`${file} is a SQLite database, but not an automation-index index; refusing to change it.`);
   }
   if (lock) lockIndex(indexDir, lock);
   for (const f of ["index.db", "index.db-journal", "index.db-wal", "index.db-shm"]) {
