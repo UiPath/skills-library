@@ -16,11 +16,12 @@ node SKILL_DIR/scripts/automation-index.mjs --index-dir INDEX_DIR query "SELECT 
 |---|---|---|
 | `folder` | folder, including personal workspaces and solution folders found through processes | `key`, `path`, `type` |
 | `process` | deployed process (a package bound to a folder) | `key` (upper-case GUID), `name`, `folder_path`, `package_id`, `version`, `process_type`, `target_framework`, `feed_id` |
-| `orch_asset` | asset in a folder. **Names, types and scope only. Values are never read.** | `name`, `folder_path`, `value_type`, `value_scope` |
+| `orch_asset` | asset in a folder. **Names, types and scope only. Values are never stored**: `assets list` returns the values of text, number and true/false assets, and the crawl drops them before saving. | `name`, `folder_path`, `value_type`, `value_scope` |
 | `orch_queue`, `orch_bucket` | queue or storage bucket in a folder | `name`, `folder_path` |
 | `orch_trigger` | time, queue or API trigger | `trigger_type`, `name`, `process_name`, `process_key`, `enabled` |
-| `orch_machine` | machine template | `name`, `type`, `scope` |
+| `orch_machine` | machine template | `name`, `type`, `scope`. License keys and tokens are never stored |
 | `job_summary` | process × folder in the job window | `runs`, `runs_30d`, `faulted`, `last_run`, `last_success`, `window_days` |
+| `job_month` | process × calendar month (UTC, by job start) in the job window | `month` (`YYYY-MM`), `runs`, `faulted`, `successful`. The first and last months are partial |
 | `job_identity` | process × local account × host machine | `local_account`, `host_machine`, `orchestrator_identity` (only with `--resolve-identities`), `runs` |
 
 `job_summary.process_key = ''` means jobs with no process (Studio debug runs, deleted processes).
@@ -30,7 +31,7 @@ node SKILL_DIR/scripts/automation-index.mjs --index-dir INDEX_DIR query "SELECT 
 | Table | One row per | Key columns |
 |---|---|---|
 | `package` | package version read, or project folder read | `package_id`, `version` (the package version, or `source:PATH` for a project folder), `kind` (process/library/other), `origin` (download/supplied/source), `layout` (modern/legacy/source/compiled), `has_sources`, `framework` (`REFramework` when its standard files are present), `target_framework`, `studio_version`, `sha256`, `solution` (folder of the enclosing `.uipx`, for sources), `file_path` |
-| `coverage` | package × stage | `stage` (download/extract), `status` (ok/indexed/compiled_only/unsupported/parse_error/download_failed), `detail` |
+| `coverage` | package × stage | `stage` (download/extract), `status`, `detail`. Download: `ok`, `download_failed`, or `ambiguous` (one id and version deployed from several feeds or folders whose contents differ, or one of which could not be read; the facts come from one copy). Extract: `indexed`, `partial` (an unreadable `project.json` or workflow, or files over the size limit), `compiled_only`, `unsupported`, `parse_error`, or `stale` (the last read of the same file failed; the facts are from an earlier read) |
 | `dependency` | package dependency | `dep_name`, `dep_spec`, `dep_version` (exact when pinned, else NULL), `is_activity_pack` |
 | `entry_point` | entry point | `path`, `source` |
 | `workflow` | `.xaml`/`.cs` file, or a workflow name recovered from a compiled DLL | `path`, `kind` (xaml/cs/compiled), `activities`, `reachable` (1 yes, 0 no, NULL unknown), `parse_error` |
@@ -40,17 +41,18 @@ node SKILL_DIR/scripts/automation-index.mjs --index-dir INDEX_DIR query "SELECT 
 | `binding` | resource in `bindings_v2.json`, also read from Maestro, Flow and agent packages | `resource`, `name`, `folder_path` |
 | `document` | document shipped with a package or project | `path`, `kind` (pdd, sdd, readme, agent_context, runbook, template, other), `format`, `template` (1 for stock framework documents), `title`, `text` (Markdown, text and .docx; PDFs are read directly from the source tree) |
 | `activity_use` | activity type per package | `activity` (Studio type name, such as `If`, `TryCatch`, `NClick`), `count` |
+| `dll_match_basis` | compiled-only package | `inventory_digest`: the Orchestrator names its assembly strings were matched against. When they change, `extract` reads the package again |
 
 ### From analysis and review
 
 | Table | Contents |
 |---|---|
-| `analyzer_run` | one row per package: `status` (ok/failed/skipped_platform/skipped_no_source_tree), counts, policy |
+| `analyzer_run` | one row per package: `status` (ok/failed/skipped_platform/skipped_no_source_tree), counts, `policy` (policy file name, type and content hash, and the governance product). A result is reused only for the same policy file; with the tenant's published policy, which can change unseen, every run analyzes again |
 | `analyzer_finding` | Workflow Analyzer output, verbatim: `level`, `rule`, `file`, `activity_id`, `description` |
 | `finding` | review findings: `rule`, `severity`, `subject`, `detail`, `evidence`, `process_key` |
 | `ai_summary` | summaries written by an agent: `model`, `text`, `source_sha256`, and the claim-by-claim `review` they passed. Non-authoritative. |
-| `process_link` | links between deployed processes: `from_key`, `to_key`, `via` (`queue` or `process`), `resource`, evidence on both sides. Rebuilt each time the index is opened |
-| `meta` | `crawl_started`, `crawl_finished` (cleared when a crawl starts), `crawl_stage`, `crawl_tenant`, `folders_locked`, `jobs_window_days`, `jobs_truncated`, `crawl_errors` (saved as the crawl goes), `inventory_<type>_ok`, `schema_version`, tool versions |
+| `process_link` | links between deployed processes: `from_key`, `to_key`, `via`, `resource`, evidence on both sides. A link needs the same queue or process name in the same folder: the folder the activity names, or the process's own. `via` is `queue` or `process`, or `queue (folder not proven)` / `process (folder not proven)` when the folder is set at runtime. Rebuilt by every `crawl` and `extract` |
+| `meta` | `crawl_started`, `crawl_finished` (cleared when a crawl starts), `crawl_stage`, `crawl_tenant`, `folders_locked`, `jobs_window_days`, `jobs_since`, `jobs_until` (when the jobs were read), `jobs_truncated` (cleared by a crawl that reads every job), `crawl_errors` (saved as the crawl goes), `inventory_<type>_ok` (process, asset, queue, bucket, trigger, machine, jobs), `crawl_tenant_id` (organization and tenant id), `crawl_base_url`, `download_feeds:PACKAGE@VERSION` (the feeds a downloaded copy came from), `schema_version`, `schema_digest`, tool versions |
 
 ## The `edge` table
 
@@ -67,7 +69,7 @@ node SKILL_DIR/scripts/automation-index.mjs --index-dir INDEX_DIR query "SELECT 
 
 There is one row per distinct value per activity. Where there is no activity (coded workflow lines, Config rows, DLL strings), there is one row per value per line. Values are scrubbed of credential material before they are stored.
 
-Edge kinds: `uses_application`, `targets_url`, `calls_api`, `reads_asset`, `writes_asset`, `reads_credential`, `writes_credential`, `uses_queue` (detail contains `mode=add` or `mode=get`), `uses_bucket`, `invokes_process`, `uses_connection` (Integration Service), `uses_connector_operation` (connector, operation and object from the activity's configuration, e.g. `uipath-salesforce-sfdc Create Account`), `uses_database`, `sends_email_to_domain`, `uses_mail_server`, `runs_code`, `ui_technology` (selector root tag: `wnd`, `html`, `sap`, `java`, `uia`, `citrix`...), `window_title`, `uses_file`, `uses_config_key`, `uses_or_descriptor`, `hardcoded_secret` (value always redacted).
+Edge kinds: `uses_application`, `targets_url`, `calls_api`, `reads_asset`, `writes_asset`, `reads_credential`, `writes_credential`, `uses_queue` (detail contains `mode=add` or `mode=get`, in coded workflows too), `uses_test_data_queue` (a test data queue: a separate Orchestrator object from a work queue of the same name), `uses_bucket`, `invokes_process`, `uses_connection` (Integration Service), `uses_connector_operation` (connector, operation and object from the activity's configuration, e.g. `uipath-salesforce-sfdc Create Account`), `uses_database`, `sends_email_to_domain`, `uses_mail_server`, `runs_code`, `ui_technology` (selector root tag: `wnd`, `html`, `sap`, `java`, `uia`, `citrix`...), `window_title`, `uses_file`, `uses_config_key`, `uses_or_descriptor`, `hardcoded_secret` (value always redacted).
 
 ## Views
 

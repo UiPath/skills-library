@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -44,6 +44,33 @@ test("a recipe needs two products and a seams guide", () => {
 
   const noSeams = errorsFor("no-seams", ({ dir }) => rmSync(join(dir, "references"), { recursive: true }));
   assert.ok(noSeams.some((e) => e.includes("seams-guide.md")));
+});
+
+test("a helper script needs tests next to it", () => {
+  const add = (withTest) => errorsFor("activity-helper", ({ dir }) => {
+    mkdirSync(join(dir, "scripts"), { recursive: true });
+    writeFileSync(join(dir, "scripts", "helper.mjs"), "export {};\n");
+    if (withTest) writeFileSync(join(dir, "scripts", "helper.test.mjs"), "import './helper.mjs';\n");
+  });
+  assert.ok(add(false).some((e) => /scripts\/helper\.mjs: no tests next to it/.test(e)));
+  assert.ok(!add(true).some((e) => /no tests next to it/.test(e)));
+  const wrongKind = errorsFor("activity-helper", ({ dir }) => {
+    mkdirSync(join(dir, "scripts"), { recursive: true });
+    writeFileSync(join(dir, "scripts", "helper.mjs"), "export {};\n");
+    writeFileSync(join(dir, "scripts", "helper.test.txt"), "not a test\n");
+  });
+  assert.ok(wrongKind.some((e) => /no tests next to it/.test(e)));
+  const python = errorsFor("activity-helper", ({ dir }) => {
+    mkdirSync(join(dir, "scripts"), { recursive: true });
+    writeFileSync(join(dir, "scripts", "helper.py"), "pass\n");
+    writeFileSync(join(dir, "scripts", "helper.test.py"), "pass\n"); // CI would never run it
+  });
+  assert.ok(python.some((e) => /helper\.py: no tests next to it/.test(e)));
+  const folder = errorsFor("activity-helper", ({ dir }) => {
+    mkdirSync(join(dir, "scripts", "helper.test.mjs"), { recursive: true }); // a folder, not a test
+    writeFileSync(join(dir, "scripts", "helper.mjs"), "export {};\n");
+  });
+  assert.ok(folder.some((e) => /helper\.mjs: no tests next to it/.test(e)));
 });
 
 test("kind skill accepts one product and no seams guide", () => {

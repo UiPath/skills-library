@@ -1,7 +1,7 @@
 ---
 name: automation-index
-description: "Builds and queries a read-only, evidence-backed index of the UiPath automations deployed in an Orchestrator tenant, or in .nupkg packages or project sources. Records which applications, URLs, APIs, assets, credentials, queues, buckets, databases, libraries and robot accounts each automation uses, with file and line, and reviews them for hard-coded secrets, missing or unused assets, processes that never run, library drift, Workflow Analyzer violations and apps or URLs outside an allow list. Use when asked what applications, URLs or robot accounts our robots use, which processes read an asset or queue, what breaks if an application, website, login page or library changes, what changed between releases, to inventory, audit or document many automations at once, or to check what is deployed against governance rules. Never builds, packs, publishes, runs or changes anything. For one project's code quality use uipath-review; to change an automation use uipath-rpa; for Orchestrator operations use uipath-platform."
-compatibility: "Node.js 22.5 or later, the same Node the uip CLI needs; no npm install. The crawl and analyze steps also need the uip CLI and a logged-in, ideally read-only, Orchestrator session."
+description: "Builds and queries a read-only, evidence-backed index of the UiPath automations deployed in an Orchestrator tenant, or in .nupkg packages or project sources. Records which applications, URLs, assets, credentials, queues, databases, libraries and robot accounts each automation uses, with file and line, and reviews them for hard-coded secrets, missing or unused assets, processes that never run, library drift, Workflow Analyzer violations and apps or URLs outside an allow list. Use when asked what applications, URLs or robot accounts our robots use, which processes read an asset or queue, what breaks if an application, website or library changes, what changed between releases, to map what is automated and what runs most, to audit or document many automations at once, or to check what is deployed against governance rules. Never builds, publishes, runs or changes anything. For one project's code quality use uipath-review; to change an automation use uipath-rpa; for Orchestrator operations use uipath-platform."
+compatibility: "Node.js 22.13 or later in the 22 line, or 24 or later (23 is not supported); no npm install. The crawl and analyze steps also need the uip CLI and a logged-in, ideally read-only, Orchestrator session."
 license: MIT
 ---
 
@@ -9,24 +9,25 @@ license: MIT
 
 > UiPath-approved community skill. Maintained by its author.
 
-Platform and CoE teams with hundreds of automations get questions like these: which applications our robots use, which URLs they reach, how many robot accounts run a process, what breaks when an application's login page changes next week. This skill answers them from a deterministic index, not from reading packages one by one. A bundled script reads Orchestrator and every deployed package with a real XML parser and writes each fact to SQLite with its file, line, activity and extractor. The agent answers from SQL, falls back to the extracted source with `file:line` citations, and reports what it could not see.
+Platform and CoE teams with hundreds of automations get questions like these: which applications our robots use, which URLs they reach, how many robot accounts run a process, which automations run most and what they work with, what breaks when an application's login page changes next week. This skill answers them from a deterministic index, not from reading packages one by one. A bundled script reads Orchestrator and every deployed package with a real XML parser and writes each fact to SQLite with its file, line, activity and extractor. The agent answers from SQL, falls back to the extracted source with `file:line` citations, and reports what it could not see.
 
 ## Critical Rules
 
-1. **Read-only.** Use only the commands in [references/read-only-operation.md](references/read-only-operation.md). Never create, update, delete, start, publish, pack, build, run or deploy anything. Never read asset values. Never run `uip login`; a human logs in.
+1. **Read-only.** Use only the commands in [references/read-only-operation.md](references/read-only-operation.md). Never create, update, delete, start, publish, pack, build, run or deploy anything. Never ask for asset values (`get-asset-value`, credentials); the index never stores them. Never run `uip login`; a human logs in.
 2. **Counts come from SQL.** Every number, list and mapping in an answer comes from a `query` result. Do not count by reading files.
 3. **Cite evidence.** Each fact you report carries its `file:line` or `activity`, its extractor and its confidence. Present `low` confidence rows as hints, never as facts.
 4. **Report coverage with every answer.** Before you say "none", "all" or give a total, check `coverage` and dynamic edges (queries at the end of [references/schema.md](references/schema.md)). Say how many automations were compiled-only, unsupported or not downloaded, and how many values are dynamic.
 5. **Keep AI text apart.** Summaries you write go in through `summary set` and are shown as non-authoritative. Never edit `index.db` any other way.
-6. **The index holds source code.** `INDEX_DIR/src/` copies the customer's packages, including any secrets in them. Do not paste its contents or the database rows into external services.
+6. **The index holds source code.** `INDEX_DIR/src/` holds a copy of each indexed project, including any secrets in it. Do not paste its contents or the database rows into external services.
 
 ## Prerequisites
 
-- Node.js 22.5 or later, which the `uip` CLI already requires. The script uses only Node built-ins, so there is nothing to install.
+- Node.js 22.13 or later in the 22 line, or 24 or later. Node 23 is not supported. The script uses only Node built-ins, so there is nothing to install.
 - For a tenant crawl: the `uip` CLI, with a human-run `uip login`, ideally as an account or external app with view permissions only. The core skill `uipath-platform` covers login and profiles.
+- Automation Cloud, Automation Cloud Public Sector and Automation Suite all work, because the script reads Orchestrator only through `uip`. Only the login differs: for Automation Suite or Public Sector, log in with `uip login --authority <PLATFORM_URL>`. So far it has been tested end to end only against Automation Cloud.
 - Without a login you can still index packages or source folders someone gives you.
 
-`SKILL_DIR` below is the folder that holds this file. `INDEX_DIR` is where the index lives; it defaults to `./automation-index`. `node SKILL_DIR/scripts/automation-index.mjs --help` lists every command and option.
+`SKILL_DIR` below is the folder that holds this file. `INDEX_DIR` is where the index lives; it defaults to `./automation-index`. Use a new or empty folder, and one per tenant: the script refuses to create an index in a folder that holds other files, and refuses a crawl of another tenant. `node SKILL_DIR/scripts/automation-index.mjs --help` lists every command and option.
 
 ## Instructions
 
@@ -82,14 +83,22 @@ node SKILL_DIR/scripts/automation-index.mjs --index-dir INDEX_DIR analyze [--pol
 
 This runs `uip rpa analyze` on a throwaway copy of each package that has sources, against the tenant's published Automation Ops policy or the supplied policy file. Windows-target and Legacy packages are recorded as `skipped_platform` on macOS and Linux. Run this step on a Windows host to cover them.
 
-### Step 6: Review and cards
+### Step 6: Review, cards and landscape
 
 ```bash
 node SKILL_DIR/scripts/automation-index.mjs --index-dir INDEX_DIR review [--restrictions FILE]
 node SKILL_DIR/scripts/automation-index.mjs --index-dir INDEX_DIR cards
+node SKILL_DIR/scripts/automation-index.mjs --index-dir INDEX_DIR landscape [--top 50] [--format json]
 ```
 
 `review` prints the path of `reports/review-DATE.md`. `cards` writes `INDEX.md` and one Markdown card per automation in `cards/`. Rules and the restriction file format are in [references/findings.md](references/findings.md).
+
+`landscape` writes `reports/landscape-DATE.md`, one page on the whole estate:
+- totals, and runs per month
+- the automations, most run first, each with the systems it works with
+- systems, folders, activity packages and libraries, each ranked by the runs of the automations that use them
+
+Without current run data, it lists automations by folder and name, and says why at the top. Repeat that note in your answer. The layout is in [references/formats.md](references/formats.md).
 
 ### Step 7: Answer questions
 
@@ -176,6 +185,11 @@ User says: "Did anything reach production without passing our analyzer rules or 
 Actions: `analyze` with the policy, `review --restrictions FILE`, then report AI-WA-001, AI-WA-002 and AI-GOV-001.
 Result: violations with evidence, plus the packages that could not be analyzed and why.
 
+**Example 7: the automation landscape**
+User says: "What do we automate, and which automations matter most?"
+Actions: `status` for coverage, then `landscape`. Lead with the most-run automations and the systems they work with. Then cover runs per month and the folders. Open the cards of the top automations to say what each one does.
+Result: a ranked overview of what is automated, with the run window stated, and every gap named that limits it (no run data, locked folders, compiled-only packages).
+
 ## Troubleshooting
 
 **Error:** `Not logged in. A human runs uip login ...`
@@ -205,7 +219,19 @@ Result: violations with evidence, plus the packages that could not be analyzed a
 **Error:** `query is read-only: ... is not allowed` or `query runs exactly one statement`.
 **Cause:** `query` accepts one `SELECT`, `WITH`, `VALUES`, `EXPLAIN` or read-only `PRAGMA` statement. **Solution:** this is by design; the index changes only through the script's commands.
 
-**Error:** `automation-index needs Node.js 22.5 or later`.
-**Cause:** an older Node is first on PATH. **Solution:** use the Node that runs the `uip` CLI (22 or later).
+**Error:** `... is not empty and holds no index` or `No index at ...`.
+**Cause:** `INDEX_DIR` points at a folder with other files in it, or at a folder with no index (a mistyped path). Only `crawl` and `extract` create an index, and only in a new or empty folder. **Solution:** pass the right `--index-dir`, or a new folder.
+
+**Error:** `This index holds tenant A; you are logged in to B`.
+**Cause:** each index holds one tenant. **Solution:** use a separate `--index-dir` for each tenant.
+
+**Error:** `Another automation-index crawl (process N, ...) is writing this index`.
+**Cause:** a second `crawl`, `extract`, `analyze`, `review`, `cards` or `summary` started while one was running. **Solution:** wait for it. The lock goes away when that process ends, however it ends; there is nothing to delete.
+
+**Symptom:** a package shows `ambiguous`, `stale` or `partial` in `status`.
+**Cause:** `ambiguous`: one package id and version is deployed from several feeds or folders, and either their contents differ or one of them could not be read (so equal contents are not proven); the index holds one copy. `stale`: the last read of the file failed, so its facts are from an earlier read. `partial`: a workflow or `project.json` could not be read, or a file was over the size limit. **Solution:** say so next to any answer about that package; fix the input and run `extract` again.
+
+**Error:** `automation-index needs Node.js 22.13 or later in the 22 line, or 24 or later; 23 is not supported`.
+**Cause:** an older Node, or Node 23, is first on PATH. **Solution:** install Node 22.13 or later in the 22 line, or 24 or later, and put it first on PATH.
 
 Extractor details and known blind spots: [references/extractors.md](references/extractors.md).
