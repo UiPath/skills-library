@@ -3709,7 +3709,10 @@ describe("full review, eleventh pass", () => {
     db.exec("CREATE TABLE t (x INTEGER); DROP TABLE t; VACUUM"); // a valid SQLite file with no schema objects
     db.close();
     assert.ok(fs.statSync(path.join(busy, "index.db")).size > 0);
+    fs.writeFileSync(path.join(busy, "index.lock.info"), "someone's text");
+    assert.equal(run(busy, "status").status, 1);
     assert.equal(run(busy, "extract", "--source", path.join(tmp, "src")).status, 1);
+    assert.equal(fs.readFileSync(path.join(busy, "index.lock.info"), "utf8"), "someone's text"); // nothing written before refusing
     const chk = new DatabaseSync(path.join(busy, "index.db"));
     assert.equal(chk.prepare("SELECT count(*) n FROM sqlite_master").get().n, 0);
     chk.close();

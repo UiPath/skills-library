@@ -643,6 +643,16 @@ function connect(indexDir, { create = false, lock = null } = {}) {
   if (!fst && !create) throw new Exit(`No index at ${indexDir}. Run crawl and extract, or extract --source, first; or pass --index-dir.`);
   if (!fst || fst.size === 0) newIndexFolderCheck(indexDir); // an empty index.db is no index either
   fs.mkdirSync(indexDir, { recursive: true });
+  // A database with no schema yet is about to be set up: the folder is checked before anything (the lock note
+  // included) is written in it.
+  if (fst && fst.size > 0) {
+    let empty = false;
+    try {
+      const peek = new DatabaseSync(file, { readOnly: true });
+      try { empty = !peek.prepare("SELECT 1 FROM sqlite_master WHERE substr(name, 1, 7) <> 'sqlite_' LIMIT 1").get(); } finally { peek.close(); }
+    } catch { /* not readable as SQLite: refused below as not an index */ }
+    if (empty) newIndexFolderCheck(indexDir);
+  }
   if (lock) lockIndex(indexDir, lock);
   for (const f of ["index.db", "index.db-journal", "index.db-wal", "index.db-shm"]) {
     let st = null;
