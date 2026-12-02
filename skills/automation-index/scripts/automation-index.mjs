@@ -642,7 +642,7 @@ function connect(indexDir, { create = false, lock = null } = {}) {
   let current = false;
   try { current = (db.one("SELECT value FROM meta WHERE key='schema_digest'") || [null])[0] === schemaDigest; } catch { /* new index */ }
   // An existing database must be an index: one with tables but not this tool's metadata and core tables is someone else's.
-  const objects = () => db.rows("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").length;
+  const objects = () => db.rows("SELECT name FROM sqlite_master WHERE substr(name, 1, 7) <> 'sqlite_'").length; // LIKE's _ matches any character
   let tables = db.rows("SELECT name FROM sqlite_master WHERE type='table'").map((r) => r[0]);
   if (!objects() && !lock) {
     lock = "upgrade"; // a reader that finds an empty database sets it up under the lock, like any writer
@@ -4617,7 +4617,10 @@ function planWrites(file, sql) {
     ro.exec("PRAGMA query_only = ON");
     let plan;
     try {
-      plan = ro.prepare("EXPLAIN " + sql.trim().replace(/;\s*$/, "")).all();
+      const stmt = sql.trim().replace(/;\s*$/, "");
+      // EXPLAIN itself never writes: it is only compiled, to check it, not explained again.
+      if (/^EXPLAIN\b/i.test(sqlSkeleton(stmt).trim())) { ro.prepare(stmt); return false; }
+      plan = ro.prepare("EXPLAIN " + stmt).all();
     } catch (e) {
       // Not compiled, so not checked: it is not run, and the index is not upgraded for it.
       throw new Exit(`query: the statement does not compile against this index (${e.message}). If the index is from an earlier version, ` +
@@ -4941,6 +4944,22 @@ function fingerprint(db, pkg, ver) {
 }
 
 /** An --out file that is safe to replace: not a link, not a folder, and not a file the index itself is made of. */
+function isOwnExport(file, size) {
+  if (size > MAX_PACKAGE_BYTES) return false;
+  let text;
+  try { text = fs.readFileSync(file, "utf8"); } catch { return false; }
+  try {
+    const first = JSON.parse(text.split("\n", 1)[0]);
+    if (isObject(first) && String(first.schema || "").startsWith("automation-index/fingerprint@")) return true;
+  } catch { /* not a fingerprint file */ }
+  try {
+    const doc = JSON.parse(text);
+    if (doc?.runs?.[0]?.tool?.driver?.name === "automation-index") return true; // SARIF
+    if (doc?.bomFormat === "CycloneDX" && (doc.metadata?.tools?.components || []).some((c) => c.name === "automation-index")) return true;
+  } catch { /* not JSON */ }
+  return false;
+}
+
 function checkOut(out, indexDir, db) {
   let st = null;
   try { st = fs.lstatSync(out); } catch { /* new file */ }
@@ -4961,18 +4980,15 @@ function checkOut(out, indexDir, db) {
   }
   // A path an earlier version stored as given (relative) cannot be resolved now: its name alone is enough to refuse.
   for (const [fp] of db.rows("SELECT DISTINCT file_path FROM package WHERE file_path IS NOT NULL")) {
-    if (!path.isAbsolute(fp) && path.basename(fp).toLowerCase() === path.basename(real).toLowerCase()) {
+    if (!path.isAbsolute(fp) && !/^[A-Za-z]:[\\/]/.test(fp) && fp.split(/[\\/]/).pop().toLowerCase() === path.basename(real).toLowerCase()) {
       throw new Exit(`${out} may be an input of this index (recorded as ${fp}); write the export somewhere else.`);
     }
   }
-  if (st && !/\.(jsonl|json|sarif)$/i.test(out)) throw new Exit(`${out} exists and is not an export file (.jsonl, .json, .sarif); an export never replaces it.`);
-  if (st) { // never over a file of a project, whether or not this index recorded it
-    for (let dir = path.dirname(real); ; dir = path.dirname(dir)) {
-      if (hasProjectJson(dir)) {
-        throw new Exit(`${out} is inside a project folder (${dir}); write the export somewhere else.`);
-      }
-      if (path.dirname(dir) === dir) break;
-    }
+  // An existing file is replaced only if it is an earlier export of this tool: a fingerprint file, a SARIF log or a
+  // CycloneDX bill of materials that this tool wrote (or an empty file). Anything else (a project's manifest, a
+  // package, someone's notes) is refused, whatever its name or where it is.
+  if (st && st.size > 0 && !isOwnExport(out, st.size)) {
+    throw new Exit(`${out} exists and is not an export written by automation-index; an export never replaces it. Choose a new file.`);
   }
 }
 

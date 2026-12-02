@@ -3588,3 +3588,54 @@ describe("full review, eighth pass", () => {
     assert.ok(!fs.existsSync(path.join(tree, "unrelated.bin")));
   });
 });
+
+describe("full review, ninth pass", () => {
+  test("export replaces only its own earlier exports; sqlitecache is not SQLite's; EXPLAIN queries run", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-pass9-"));
+    const act = `<Activity ${NS}><Sequence sap2010:WorkflowViewState.IdRef="S1"/></Activity>`;
+    write(path.join(tmp, "src", "A", "project.json"), JSON.stringify({ name: "A", main: "Main.xaml" }));
+    write(path.join(tmp, "src", "A", "Main.xaml"), act);
+    const ix = path.join(tmp, "ix");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    // its own earlier exports, in every format, are replaced
+    for (const [fmt, name] of [["jsonl", "f.jsonl"], ["sarif", "r.sarif"], ["cyclonedx", "bom.json"]]) {
+      const out = path.join(tmp, "out", name);
+      fs.mkdirSync(path.dirname(out), { recursive: true });
+      assert.equal(run(ix, "export", "--format", fmt, "--out", out).status, 0, fmt);
+      assert.equal(run(ix, "export", "--format", fmt, "--out", out).status, 0, `${fmt} again`);
+    }
+    // an agent project's manifest, an archive named .json, a file in an unreadable project: never
+    const agent = path.join(tmp, "agents", "Bot", "agent.json");
+    write(agent, '{"name":"Bot"}');
+    assert.equal(run(ix, "export", "--out", agent).status, 1);
+    assert.equal(fs.readFileSync(agent, "utf8"), '{"name":"Bot"}');
+    const archive = path.join(tmp, "drop", "B.json");
+    fs.mkdirSync(path.dirname(archive), { recursive: true });
+    nupkg(archive, "B", "1.0.0", { "project.json": JSON.stringify({ name: "B", main: "Main.xaml" }), "Main.xaml": act });
+    const bytes = fs.readFileSync(archive);
+    assert.equal(run(ix, "export", "--out", archive).status, 1);
+    assert.ok(fs.readFileSync(archive).equals(bytes));
+    // a path an earlier version stored with Windows separators
+    const db = openDb(ix);
+    db.prepare("INSERT INTO package (package_id, version, kind, origin, file_path) VALUES ('W', '1', 'process', 'supplied', 'archives\\\\W.jsonl')").run();
+    db.close();
+    const moved = path.join(tmp, "moved", "archives", "W.jsonl");
+    fs.mkdirSync(path.dirname(moved), { recursive: true });
+    const r0 = run(ix, "export", "--out", moved);
+    assert.equal(r0.status, 1); // its name is a recorded input, so it may be that input
+    assert.match(r0.stderr, /may be an input of this index \(recorded as archives\\+W\.jsonl\)/);
+    // a foreign table whose name starts like SQLite's own
+    const other = path.join(tmp, "other");
+    fs.mkdirSync(other);
+    const f = new DatabaseSync(path.join(other, "index.db"));
+    f.exec("CREATE TABLE sqlitecache (id INTEGER)");
+    f.close();
+    assert.equal(run(other, "status").status, 1);
+    const chk = new DatabaseSync(path.join(other, "index.db"));
+    assert.equal(chk.prepare("SELECT count(*) n FROM sqlite_master").get().n, 1);
+    chk.close();
+    // EXPLAIN statements, as documented
+    const r = run(ix, "query", "EXPLAIN QUERY PLAN SELECT * FROM package");
+    assert.equal(r.status, 0, r.stderr);
+  });
+});
