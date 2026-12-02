@@ -3639,3 +3639,51 @@ describe("full review, ninth pass", () => {
     assert.equal(r.status, 0, r.stderr);
   });
 });
+
+describe("full review, tenth pass", () => {
+  test("a combined report is never replaced; a folder at a report's name is kept; a populated or unlistable folder never gets a new index", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-pass10-"));
+    const act = `<Activity ${NS}><Sequence sap2010:WorkflowViewState.IdRef="S1"/></Activity>`;
+    write(path.join(tmp, "src", "A", "project.json"), JSON.stringify({ name: "A", main: "Main.xaml" }));
+    write(path.join(tmp, "src", "A", "Main.xaml"), act);
+    const ix = path.join(tmp, "ix");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    const sarif = path.join(tmp, "merged.sarif");
+    assert.equal(run(ix, "export", "--format", "sarif", "--out", sarif).status, 0);
+    const doc = JSON.parse(fs.readFileSync(sarif, "utf8"));
+    doc.runs.push({ tool: { driver: { name: "another-scanner" } }, results: [{ ruleId: "X" }] });
+    fs.writeFileSync(sarif, JSON.stringify(doc));
+    assert.equal(run(ix, "export", "--format", "sarif", "--out", sarif).status, 1);
+    assert.equal(JSON.parse(fs.readFileSync(sarif, "utf8")).runs.length, 2);
+    const jl = path.join(tmp, "mixed.jsonl");
+    assert.equal(run(ix, "export", "--out", jl).status, 0);
+    fs.appendFileSync(jl, JSON.stringify({ tool: "another", data: 1 }) + "\n");
+    assert.equal(run(ix, "export", "--out", jl).status, 1);
+    const today = new Date().toISOString().slice(0, 10);
+    for (const cmd of ["landscape", "review"]) {
+      const dir = path.join(ix, "reports", `${cmd}-${today}.md`);
+      write(path.join(dir, "notes.txt"), "mine");
+      assert.equal(run(ix, cmd).status, 1, cmd);
+      assert.equal(fs.readFileSync(path.join(dir, "notes.txt"), "utf8"), "mine");
+      fs.rmSync(dir, { recursive: true });
+    }
+    const busy = path.join(tmp, "busy");
+    write(path.join(busy, "project.json"), "{}");
+    new DatabaseSync(path.join(busy, "index.db")).close(); // an empty index.db among someone's files
+    assert.equal(run(busy, "extract", "--source", path.join(tmp, "src")).status, 1);
+    const chk = new DatabaseSync(path.join(busy, "index.db"));
+    assert.equal(chk.prepare("SELECT count(*) n FROM sqlite_master").get().n, 0);
+    chk.close();
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const locked = path.join(tmp, "locked");
+      fs.mkdirSync(locked);
+      fs.chmodSync(locked, 0o300); // writable and searchable, not listable
+      try {
+        assert.equal(run(locked, "extract", "--source", path.join(tmp, "src")).status, 1);
+      } finally {
+        fs.chmodSync(locked, 0o755);
+      }
+      assert.ok(!fs.existsSync(path.join(locked, "index.db")));
+    }
+  });
+});
