@@ -886,7 +886,13 @@ function validPackage(file) {
   try {
     const st = fs.lstatSync(file);
     if (!st.isFile() || st.size < 22 || st.size > MAX_PACKAGE_BYTES) return false;
-    return new Zip(fs.readFileSync(file)).names().length > 0;
+    const z = new Zip(fs.readFileSync(file));
+    const names = z.names();
+    // The members extraction reads first must read back (local header and CRC), not only be listed.
+    const key = names.filter((n) => /(^|\/)project\.json$/i.test(n) || /^[^/]+\.nuspec$/i.test(n));
+    if (!names.length || !key.length) return false;
+    for (const n of key) z.read(n);
+    return true;
   } catch { return false; }
 }
 
@@ -2773,7 +2779,10 @@ function extractOne(db, indexDir, p, kind = "process", origin = "download", forc
   if (prev && prev[0] === digest && prev[1] === EXTRACTOR_VERSION && prevBasis === basis && prevStatus !== "stale" && !force && treeOk()) {
     // Unchanged: only the path it was read from is brought up to date (earlier versions stored it as given).
     const was = db.one("SELECT file_path, origin FROM package WHERE package_id=? AND version=?", pkg, ver);
-    if (was && was[1] === origin && was[0] && !path.isAbsolute(was[0]) && path.basename(was[0]) === path.basename(p)) {
+    // Repaired only for the same kind of input, when the recorded path is relative with the same name (an earlier
+    // version), or is gone (a download renamed by the new cache scheme): a second copy elsewhere is not the input.
+    const movedDownload = origin === "download" && was && was[0] && !fs.existsSync(was[0]);
+    if (was && was[1] === origin && was[0] && ((!path.isAbsolute(was[0]) && path.basename(was[0]) === path.basename(p)) || movedDownload)) {
       db.run("UPDATE package SET file_path=? WHERE package_id=? AND version=?", p, pkg, ver);
     }
     return [pkg, ver];
@@ -2976,6 +2985,7 @@ class Uip {
   constructor(binary = null, profile = null, timeout = 300) {
     const bin = binary || which("uip");
     if (!bin) throw new Exit("uip CLI not found on PATH. Install it or pass --uip PATH.");
+    if (binary && !(fs.existsSync(binary) && fs.statSync(binary).isFile())) throw new Exit(`--uip ${binary}: no such file. Pass the path of the uip CLI.`);
     this.profile = profile;
     this.timeout = timeout;
     // Never through a shell: arguments include names that come from Orchestrator data.
@@ -3596,6 +3606,12 @@ function downloadLibraries(db, uip, pkgDir, attempt) {
     }
     removeEntry(tmp);
     coverage(db, name, ver, "download", ok ? "ok" : "download_failed", ok ? "" : last);
+    if (!ok) { // facts an earlier download of this library left are no longer known to be current
+      removeEntry(dest);
+      if (db.one("SELECT 1 FROM package WHERE lower(package_id)=lower(?) AND version=? AND origin='download'", name, ver)) {
+        coverage(db, name, ver, "extract", "stale", `the library could not be downloaded again (${cut(last, 200)}); facts are from an earlier copy`);
+      }
+    }
     log(`  ${ok ? "ok " : "ERR"} library ${name}@${ver}`);
     if (ok) want(depsOf(dest));
   }
@@ -3625,7 +3641,9 @@ const SKIP_DIRS_IN_SOURCE = new Set([".local", ".git", "node_modules", ".objects
 
 function cmdExtract(a) {
   // Inputs are checked before the index is opened or anything in it is recovered or removed.
-  for (const d0 of a.nupkg || []) if (!fs.existsSync(path.resolve(d0))) throw new Exit(`No such file or folder: ${d0}`);
+  a.nupkg = (a.nupkg || []).map((d0) => {
+    try { return fs.realpathSync.native(d0); } catch { throw new Exit(`No such file or folder: ${d0}`); } // resolved once, used throughout
+  });
   for (const d of a.source || []) if (!fs.existsSync(d) || !fs.statSync(d).isDirectory()) throw new Exit(`No such folder: ${d}`);
   const db = connect(a.indexDir, { create: true, lock: "extract" });
   recoverTrees(indexSubdir(a.indexDir, "src")); // refuse a linked src/ before anything is written; finish stopped swaps
@@ -3637,9 +3655,7 @@ function cmdExtract(a) {
       if (CACHE_NAME.test(fn)) inputs.push([path.join(pkgDir, fn), fn.startsWith("lib__") ? "library" : "process", "download", null, null]);
     }
   }
-  for (const d0 of a.nupkg || []) {
-    const d = fs.realpathSync.native(d0); // as the OS resolves it; stored as given would be read against another directory later
-    if (!fs.existsSync(d)) throw new Exit(`No such file or folder: ${d0}`);
+  for (const d of a.nupkg) {
     if (fs.statSync(d).isFile()) {
       inputs.push([d, "process", "supplied", null, null]);
       continue;
@@ -3749,7 +3765,10 @@ function cmdExtract(a) {
 function cmdAnalyze(a) {
   // The CLI and the policy file are checked before the index is opened.
   const uip = new Uip(a.uip, a.profile, a.timeout);
-  if (a.policyFile) { try { fs.accessSync(a.policyFile, fs.constants.R_OK); } catch (e) { throw new Exit(`Cannot read --policy-file ${a.policyFile}: ${e.code}`); } }
+  if (a.policyFile) {
+    try { fs.accessSync(a.policyFile, fs.constants.R_OK); } catch (e) { throw new Exit(`Cannot read --policy-file ${a.policyFile}: ${e.code}`); }
+    if (!fs.statSync(a.policyFile).isFile()) throw new Exit(`--policy-file ${a.policyFile} is not a file`);
+  }
   const db = connect(a.indexDir, { lock: "analyze" });
   let rows = db.rows("SELECT package_id, version, target_framework, has_sources FROM package WHERE has_sources=1 ORDER BY package_id");
   if (a.only) rows = rows.filter((r) => fnmatch(r[0], a.only));
@@ -4117,7 +4136,7 @@ function readRestrictions(file) {
   for (const [k, sec] of Object.entries(pol)) {
     if (!isObject(sec)) bad(`'${k}' must be an object with allow and/or deny lists`);
     for (const l of Object.keys(sec)) if (!["allow", "deny"].includes(l)) bad(`unknown list '${k}.${l}'`);
-    for (const l of ["allow", "deny"]) if (sec[l] !== undefined && sec[l] !== null && !(Array.isArray(sec[l]) && sec[l].every((x) => typeof x === "string"))) bad(`'${k}.${l}' must be a list of patterns`);
+    for (const l of ["allow", "deny"]) if (l in sec && !(Array.isArray(sec[l]) && sec[l].every((x) => typeof x === "string"))) bad(`'${k}.${l}' must be a list of patterns (leave it out instead of null)`);
   }
   return pol;
 }
@@ -5038,7 +5057,9 @@ function plainMarkdown(s) {
 }
 
 function cmdSummary(a) {
-  const db = connect(a.indexDir, { lock: "summary" });
+  if (a.action === "set" && !(a.package && a.version && a.model && a.file && a.review)) throw new Exit("summary set needs --package --version --model --file --review");
+  if (a.action === "set") for (const f of [a.file, a.review]) if (!fs.existsSync(f) || !fs.statSync(f).isFile()) throw new Exit(`No such file: ${f}`);
+  const db = connect(a.indexDir, a.action === "list" ? {} : { lock: "summary" }); // listing only reads
   if (a.action === "list") {
     for (const r of db.rows("SELECT s.package_id, s.version, s.model, s.written_at, s.source_sha256 = k.sha256, s.review IS NOT NULL FROM ai_summary s LEFT JOIN package k USING (package_id, version)")) {
       console.log(`${r[0]}@${r[1]}  ${r[2]}  ${r[3]}  ${r[4] ? "current" : "STALE"}  ${r[5] ? "reviewed" : "NOT REVIEWED"}`);
@@ -5134,12 +5155,16 @@ function isOwnExport(file, size) {
 /** Write an export to the path checkOut approved: an earlier export there is removed first, and the file is created
  * exclusively, so nothing that appeared after the check is written through. */
 function writeExport(real, text) {
-  const st = fs.lstatSync(real, { throwIfNoEntry: false });
-  if (st) {
-    if (!st.isFile() || !isOwnExport(real, st.size) && st.size > 0) throw new Exit(`${real} changed after it was checked; nothing was written.`);
-    fs.unlinkSync(real);
+  // Written whole to a new file next to it, then moved over: a failed write leaves the previous export as it was.
+  const tmp = `${real}.writing-${process.pid}`;
+  fs.writeFileSync(tmp, text, { encoding: "utf8", flag: "wx" });
+  try {
+    const st = fs.lstatSync(real, { throwIfNoEntry: false });
+    if (st && (!st.isFile() || (st.size > 0 && !isOwnExport(real, st.size)))) throw new Exit(`${real} changed after it was checked; nothing was written.`);
+    fs.renameSync(tmp, real);
+  } finally {
+    fs.rmSync(tmp, { force: true });
   }
-  fs.writeFileSync(real, text, { encoding: "utf8", flag: "wx" });
 }
 
 function checkOut(out, indexDir, db) {
@@ -5181,6 +5206,7 @@ function checkOut(out, indexDir, db) {
 }
 
 function cmdExport(a) {
+  if (a.out && /[\\/]$/.test(a.out)) throw new Exit(`--out ${a.out} ends with a path separator; name a file.`);
   if (a.format !== "jsonl" && a.package) throw new Exit("--package filters fingerprints only; sarif and cyclonedx cover the whole index");
   const db = connect(a.indexDir);
   if (a.format !== "jsonl") {

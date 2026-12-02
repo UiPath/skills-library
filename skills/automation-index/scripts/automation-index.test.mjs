@@ -3975,3 +3975,105 @@ if (a.startsWith("login status")) ok(JSON.parse(fs.readFileSync(${JSON.stringify
     assert.equal(fs.readFileSync(path.join(ix, "index.lock.info"), "utf8"), "someone's note");
   });
 });
+
+describe("full review, sixteenth pass", () => {
+  let tmp;
+  const act = (body = "") => `<Activity ${NS}><Sequence sap2010:WorkflowViewState.IdRef="S1">${body}</Sequence></Activity>`;
+  const q1 = (ix, sql) => { const db = openDb(ix); try { return { ...db.prepare(sql).get() }; } finally { db.close(); } };
+  before(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-pass16-"));
+    write(path.join(tmp, "src", "A", "project.json"), JSON.stringify({ name: "A", main: "Main.xaml" }));
+    write(path.join(tmp, "src", "A", "Main.xaml"), act(`<uix:NApplicationCard DisplayName="x" sap2010:WorkflowViewState.IdRef="N1"><uix:NApplicationCard.TargetApp><uix:TargetApp FilePath="app.exe" /></uix:NApplicationCard.TargetApp></uix:NApplicationCard>`));
+  });
+
+  test("review: a null restriction list is refused, not read as no list; analyze with a missing --uip changes nothing", () => {
+    const ix = path.join(tmp, "rev");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    const pol = path.join(tmp, "pol.json");
+    fs.writeFileSync(pol, JSON.stringify({ applications: { allow: null } }));
+    const r = run(ix, "review", "--restrictions", pol);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /must be a list of patterns/);
+    const w = openDb(ix);
+    w.prepare("INSERT INTO analyzer_run VALUES ('A', 'source:src/A', 'ok', NULL, 1, 0, 0, 'tenant/default', 'T')").run();
+    w.prepare("INSERT INTO analyzer_finding VALUES ('A', 'source:src/A', 'Error', 'ST-X', 'ST-X', 'Main.xaml', 'N1', 'x', 'kept', NULL)").run();
+    w.close();
+    assert.equal(run(ix, "analyze", "--uip", path.join(tmp, "no-such-uip"), "--force").status, 1);
+    assert.equal(q1(ix, "SELECT count(*) n FROM analyzer_finding WHERE description='kept'").n, 1);
+  });
+
+  test("export: a failed re-export keeps the previous one; a trailing separator is refused before the index opens", () => {
+    const ix = path.join(tmp, "exp");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    const out = path.join(tmp, "out", "base.jsonl");
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    assert.equal(run(ix, "export", "--out", out).status, 0);
+    const before = fs.readFileSync(out, "utf8");
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      fs.chmodSync(path.dirname(out), 0o555); // the new export cannot be written next to it
+      try { assert.equal(run(ix, "export", "--out", out).status, 1); } finally { fs.chmodSync(path.dirname(out), 0o755); }
+      assert.equal(fs.readFileSync(out, "utf8"), before);
+    }
+    const w = openDb(ix);
+    w.prepare("UPDATE meta SET value='an-earlier-revision' WHERE key='schema_digest'").run();
+    w.close();
+    assert.equal(run(ix, "export", "--out", path.join(tmp, "out") + "/").status, 1);
+    assert.equal(q1(ix, "SELECT value FROM meta WHERE key='schema_digest'").value, "an-earlier-revision");
+  });
+
+  test("downloads: a library that fails to download again is marked stale; an archive with an unreadable member is not kept", () => {
+    const d = path.join(tmp, "dl");
+    fs.mkdirSync(d);
+    const P = path.join(d, "p.nupkg"), L = path.join(d, "l.nupkg");
+    nupkg(P, "P", "1", { "project.json": JSON.stringify({ name: "P", main: "Main.xaml", dependencies: { L: "[1.0.0]" } }), "Main.xaml": act() });
+    nupkg(L, "L", "1.0.0", { "project.json": JSON.stringify({ name: "L", main: "Main.xaml", designOptions: { outputType: "Library" } }), "Main.xaml": act() });
+    const libDown = path.join(d, "lib-down");
+    const fake = path.join(d, "fake.mjs");
+    fs.writeFileSync(fake, `import fs from "node:fs";
+const args = process.argv.slice(2).filter((x, i, all) => x !== "--output" && all[i - 1] !== "--output");
+const a = args.join(" ");
+const ok = (Data) => console.log(JSON.stringify({ Result: "Success", Data, Pagination: { HasMore: false } }));
+if (a.startsWith("login status")) ok({ Status: "Logged in" });
+else if (a.startsWith("or folders list")) ok([{ Key: "f1", Path: "East" }]);
+else if (a.startsWith("or processes list")) ok([{ Key: "k1", Name: "P", FolderKey: "f1", OrganizationUnitFullyQualifiedName: "East", ProcessKey: "P", ProcessVersion: "1", FeedId: "x" }]);
+else if (a.startsWith("or packages download")) { fs.copyFileSync(${JSON.stringify(P)}, args[args.indexOf("-d") + 1]); ok({ FeedId: "x" }); }
+else if (a.startsWith("or libraries download") && fs.existsSync(${JSON.stringify(libDown)})) console.log(JSON.stringify({ Result: "Failure", Message: "feed down" }));
+else if (a.startsWith("or libraries download")) { fs.copyFileSync(${JSON.stringify(L)}, args[args.indexOf("-d") + 1]); ok({}); }
+else ok([]);`);
+    const ix = path.join(d, "ix");
+    assert.equal(run(ix, "crawl", "--uip", fake, "--skip-jobs").status, 0);
+    assert.equal(run(ix, "extract").status, 0);
+    assert.equal(q1(ix, "SELECT status FROM coverage WHERE package_id='L' AND stage='extract'").status, "indexed");
+    for (const f of fs.readdirSync(path.join(ix, "packages"))) if (f.startsWith("lib__")) fs.rmSync(path.join(ix, "packages", f));
+    fs.writeFileSync(libDown, "1");
+    assert.equal(run(ix, "crawl", "--uip", fake, "--skip-jobs").status, 0);
+    assert.equal(q1(ix, "SELECT status FROM coverage WHERE package_id='L' AND stage='extract'").status, "stale");
+    // a central directory that lists project.json, with that member's local header damaged
+    const broken = Buffer.from(fs.readFileSync(L));
+    const at = broken.indexOf(Buffer.from("content/project.json")) - 30;
+    broken.writeUInt32LE(0, at);
+    const bad = path.join(d, "bad.nupkg");
+    fs.writeFileSync(bad, broken);
+    fs.rmSync(libDown);
+    fs.copyFileSync(bad, L); // the feed now serves the damaged archive
+    assert.equal(run(ix, "crawl", "--uip", fake, "--skip-jobs").status, 0);
+    assert.ok(!fs.readdirSync(path.join(ix, "packages")).some((f) => f.startsWith("lib__")));
+  });
+
+  test("a download kept under the old cache name keeps its stale tracking after the rename", () => {
+    const d = path.join(tmp, "mv");
+    const ix = path.join(d, "ix");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    fs.mkdirSync(path.join(ix, "packages"), { recursive: true });
+    nupkg(path.join(ix, "packages", "P@1.nupkg"), "P", "1", { "project.json": JSON.stringify({ name: "P", main: "Main.xaml" }), "Main.xaml": act() });
+    // an index from before the cache names changed: index.db written by extract on the old file
+    assert.equal(run(ix, "extract", "--nupkg", path.join(ix, "packages", "P@1.nupkg")).status, 0);
+    const w = openDb(ix);
+    w.prepare("UPDATE package SET origin='download' WHERE package_id='P'").run();
+    w.close();
+    const renamed = path.join(ix, "packages", "pkg__P@1_0123456789.nupkg");
+    fs.renameSync(path.join(ix, "packages", "P@1.nupkg"), renamed);
+    assert.equal(run(ix, "extract").status, 0); // the same bytes under the new name: a cache hit
+    assert.equal(fs.realpathSync(q1(ix, "SELECT file_path FROM package WHERE package_id='P'").file_path), fs.realpathSync(renamed));
+  });
+});
