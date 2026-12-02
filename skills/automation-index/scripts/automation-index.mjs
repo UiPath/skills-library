@@ -2986,6 +2986,9 @@ class Uip {
     const bin = binary || which("uip");
     if (!bin) throw new Exit("uip CLI not found on PATH. Install it or pass --uip PATH.");
     if (binary && !(fs.existsSync(binary) && fs.statSync(binary).isFile())) throw new Exit(`--uip ${binary}: no such file. Pass the path of the uip CLI.`);
+    if (!/\.(c|m)?js$/i.test(bin) && !(process.platform === "win32" && /\.(cmd|bat|exe)$/i.test(bin))) {
+      try { fs.accessSync(bin, fs.constants.X_OK); } catch { throw new Exit(`${bin} cannot be run (not executable). Pass the path of the uip CLI.`); }
+    }
     this.profile = profile;
     this.timeout = timeout;
     // Never through a shell: arguments include names that come from Orchestrator data.
@@ -3608,9 +3611,8 @@ function downloadLibraries(db, uip, pkgDir, attempt) {
     coverage(db, name, ver, "download", ok ? "ok" : "download_failed", ok ? "" : last);
     if (!ok) { // facts an earlier download of this library left are no longer known to be current
       removeEntry(dest);
-      if (db.one("SELECT 1 FROM package WHERE lower(package_id)=lower(?) AND version=? AND origin='download'", name, ver)) {
-        coverage(db, name, ver, "extract", "stale", `the library could not be downloaded again (${cut(last, 200)}); facts are from an earlier copy`);
-      }
+      const known = db.one("SELECT package_id FROM package WHERE lower(package_id)=lower(?) AND version=? AND origin='download'", name, ver);
+      if (known) coverage(db, known[0], ver, "extract", "stale", `the library could not be downloaded again (${cut(last, 200)}); facts are from an earlier copy`);
     }
     log(`  ${ok ? "ok " : "ERR"} library ${name}@${ver}`);
     if (ok) want(depsOf(dest));
@@ -3745,6 +3747,7 @@ function cmdExtract(a) {
       db.rollback();
       bad++;
       coverage(db, path.basename(p), "?", "extract", "parse_error", `${e.constructor.name}: ${e.message}`);
+      if (origin === "download") removeEntry(p); // a damaged download is not kept: the next crawl fetches it again
       // Facts an earlier read of this same input left in the index are now out of date: say so wherever coverage is read.
       for (const [opkg, over] of db.rows("SELECT package_id, version FROM package WHERE file_path=? AND origin=?", p, origin)) {
         coverage(db, opkg, over, "extract", "stale", `the last read of ${p} failed (${cut(e.message, 200)}); facts are from an earlier read`);
@@ -5152,16 +5155,38 @@ function isOwnExport(file, size) {
   return false;
 }
 
+/** The destination checks that need no index: run before the index is opened (or upgraded). */
+function preCheckOut(out) {
+  if (/[\\/]$/.test(out)) throw new Exit(`--out ${out} ends with a path separator; name a file.`);
+  let parent;
+  try { parent = fs.realpathSync.native(path.dirname(out)); } catch (e) { throw new Exit(`--out ${out}: its folder ${path.dirname(out)} does not exist (${e.code}).`); }
+  if (!fs.statSync(parent).isDirectory()) throw new Exit(`--out ${out}: ${parent} is not a folder.`);
+  let st = null;
+  try { st = fs.lstatSync(out); } catch (e) { if (e.code !== "ENOENT") throw new Exit(`Cannot check ${out} (${e.code}); write the export somewhere else.`); }
+  if (st && (st.isSymbolicLink() || !st.isFile())) throw new Exit(`${out} is a symbolic link or not a file; refusing to write through it.`);
+  if (st && st.size > 0 && !isOwnExport(out, st.size)) throw new Exit(`${out} exists and is not an export written by automation-index; an export never replaces it. Choose a new file.`);
+}
+
 /** Write an export to the path checkOut approved: an earlier export there is removed first, and the file is created
  * exclusively, so nothing that appeared after the check is written through. */
 function writeExport(real, text) {
-  // Written whole to a new file next to it, then moved over: a failed write leaves the previous export as it was.
-  const tmp = `${real}.writing-${process.pid}`;
-  fs.writeFileSync(tmp, text, { encoding: "utf8", flag: "wx" });
+  // Written whole to a short-named file next to it, then published: a failed write leaves the previous export as it
+  // was and no partial file behind. A replacement keeps the previous file's permissions; a first export is published
+  // with a hard link, which fails if another program created the file meanwhile.
+  const before = fs.lstatSync(real, { throwIfNoEntry: false });
+  const tmp = path.join(path.dirname(real), `.ai-export-${process.pid}-${crypto.randomBytes(4).toString("hex")}.tmp`);
   try {
+    fs.writeFileSync(tmp, text, { encoding: "utf8", flag: "wx", mode: before ? before.mode & 0o777 : 0o666 });
+    if (before) fs.chmodSync(tmp, before.mode & 0o777); // the mode option is narrowed by the umask: set it exactly
     const st = fs.lstatSync(real, { throwIfNoEntry: false });
     if (st && (!st.isFile() || (st.size > 0 && !isOwnExport(real, st.size)))) throw new Exit(`${real} changed after it was checked; nothing was written.`);
-    fs.renameSync(tmp, real);
+    if (!st) {
+      try { fs.linkSync(tmp, real); } catch (e) {
+        if (e.code === "EEXIST") throw new Exit(`${real} was created by something else while exporting; nothing was written.`);
+        if (!["ENOTSUP", "EPERM", "EXDEV", "ENOSYS"].includes(e.code)) throw e;
+        fs.copyFileSync(tmp, real, fs.constants.COPYFILE_EXCL); // no hard links here: still never over an existing file
+      }
+    } else fs.renameSync(tmp, real);
   } finally {
     fs.rmSync(tmp, { force: true });
   }
@@ -5206,7 +5231,7 @@ function checkOut(out, indexDir, db) {
 }
 
 function cmdExport(a) {
-  if (a.out && /[\\/]$/.test(a.out)) throw new Exit(`--out ${a.out} ends with a path separator; name a file.`);
+  if (a.out) preCheckOut(a.out); // everything about the destination that needs no index, before the index opens
   if (a.format !== "jsonl" && a.package) throw new Exit("--package filters fingerprints only; sarif and cyclonedx cover the whole index");
   const db = connect(a.indexDir);
   if (a.format !== "jsonl") {

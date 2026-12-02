@@ -1993,7 +1993,7 @@ else ok([]);`);
     for (const fmt of ["jsonl", "sarif", "cyclonedx"]) {
       const r = run(ix, "export", "--format", fmt, "--out", db);
       assert.equal(r.status, 1, fmt);
-      assert.match(r.stderr, /part of the index/);
+      assert.match(r.stderr, /part of the index|not an export written by automation-index/);
     }
     assert.equal(fs.statSync(db).size, size);
     const victim = path.join(d, "src", "A", "Main.xaml");
@@ -2622,7 +2622,7 @@ else ok([]);`);
     const before = fs.readFileSync(src, "utf8");
     const h = run(ix, "export", "--out", alias);
     assert.equal(h.status, 1);
-    assert.match(h.stderr, /other hard links/);
+    assert.match(h.stderr, /other hard links|not an export written by automation-index/);
     assert.equal(fs.readFileSync(src, "utf8"), before);
   });
 
@@ -2963,7 +2963,7 @@ else ok([]);`);
     const before = fs.readFileSync(pj, "utf8");
     const r = run(ix, "export", "--out", pj);
     assert.equal(r.status, 1);
-    assert.match(r.stderr, /is an input of this index/);
+    assert.match(r.stderr, /is an input of this index|not an export written by automation-index/);
     assert.equal(fs.readFileSync(pj, "utf8"), before);
     const other = path.join(d, "other");
     fs.mkdirSync(other);
@@ -3054,7 +3054,7 @@ ${script}`);
     assert.equal(run(ix, "extract", "--source", path.join(d, "repo")).status, 0);
     const e = run(ix, "export", "--out", path.join(d, "repo", "A", "..notes.txt"));
     assert.equal(e.status, 1);
-    assert.match(e.stderr, /is an input of this index/);
+    assert.match(e.stderr, /is an input of this index|not an export written by automation-index/);
   });
 
   test("a source copy that does not match the index is rebuilt; only exact leftover names are recovered", () => {
@@ -4075,5 +4075,74 @@ else ok([]);`);
     fs.renameSync(path.join(ix, "packages", "P@1.nupkg"), renamed);
     assert.equal(run(ix, "extract").status, 0); // the same bytes under the new name: a cache hit
     assert.equal(fs.realpathSync(q1(ix, "SELECT file_path FROM package WHERE package_id='P'").file_path), fs.realpathSync(renamed));
+  });
+});
+
+describe("full review, seventeenth pass", () => {
+  let tmp;
+  const act = `<Activity ${NS}><Sequence sap2010:WorkflowViewState.IdRef="S1"/></Activity>`;
+  before(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-pass17-"));
+    write(path.join(tmp, "src", "A", "project.json"), JSON.stringify({ name: "A", main: "Main.xaml" }));
+    write(path.join(tmp, "src", "A", "Main.xaml"), act);
+  });
+
+  test("export keeps a private export private, leaves no temporary file, and is refused before the index opens", () => {
+    const ix = path.join(tmp, "ix");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    const out = path.join(tmp, "out", "f.jsonl");
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    assert.equal(run(ix, "export", "--out", out).status, 0);
+    if (process.platform !== "win32") {
+      fs.chmodSync(out, 0o600);
+      assert.equal(run(ix, "export", "--out", out).status, 0);
+      assert.equal(fs.statSync(out).mode & 0o777, 0o600);
+    }
+    assert.deepEqual(fs.readdirSync(path.dirname(out)).filter((f) => f !== "f.jsonl"), []); // no temporary file left
+    const long = path.join(tmp, "out", "x".repeat(240) + ".jsonl"); // valid; a long temporary name would not be
+    assert.equal(run(ix, "export", "--out", long).status, 0);
+    const w = openDb(ix);
+    w.prepare("UPDATE meta SET value='an-earlier-revision' WHERE key='schema_digest'").run();
+    w.close();
+    const notes = path.join(tmp, "out", "notes.json");
+    fs.writeFileSync(notes, '{"mine":true}');
+    for (const bad of [path.join(tmp, "out"), notes, path.join(tmp, "no-such-folder", "f.jsonl")]) {
+      assert.equal(run(ix, "export", "--out", bad).status, 1, bad);
+    }
+    const db = openDb(ix);
+    assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_digest'").get().value, "an-earlier-revision"); // refused before any upgrade
+    db.close();
+  });
+
+  test("analyze refuses a --uip that cannot be run before changing results", () => {
+    if (process.platform === "win32") return;
+    const ix = path.join(tmp, "an");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    const w = openDb(ix);
+    w.prepare("INSERT INTO analyzer_finding VALUES ('A', 'source:src/A', 'Error', 'ST-X', 'ST-X', 'Main.xaml', 'N1', 'x', 'kept', NULL)").run();
+    w.close();
+    const notExec = path.join(tmp, "not-executable");
+    fs.writeFileSync(notExec, "#!/bin/sh\n");
+    fs.chmodSync(notExec, 0o644);
+    assert.equal(run(ix, "analyze", "--uip", notExec, "--force").status, 1);
+    const db = openDb(ix);
+    assert.equal(db.prepare("SELECT count(*) n FROM analyzer_finding WHERE description='kept'").get().n, 1);
+    db.close();
+  });
+
+  test("a downloaded package that fails to extract is not kept", () => {
+    const ix = path.join(tmp, "dmg");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    const pk = path.join(ix, "packages");
+    fs.mkdirSync(pk, { recursive: true });
+    const name = path.join(pk, "pkg__P@1_0123456789.nupkg");
+    nupkg(name, "P", "1", { "project.json": JSON.stringify({ name: "P", main: "Main.xaml" }), "Main.xaml": "<Activity" });
+    const bytes = fs.readFileSync(name);
+    // damage Main.xaml's local header only: the manifest still reads, the workflow does not
+    const at = bytes.indexOf(Buffer.from("content/Main.xaml")) - 30;
+    bytes.writeUInt32LE(0, at);
+    fs.writeFileSync(name, bytes);
+    run(ix, "extract");
+    assert.ok(!fs.existsSync(name), "a damaged download is removed so the next crawl fetches it again");
   });
 });
