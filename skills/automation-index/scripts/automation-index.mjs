@@ -642,8 +642,13 @@ function connect(indexDir, { create = false, lock = null } = {}) {
   let current = false;
   try { current = (db.one("SELECT value FROM meta WHERE key='schema_digest'") || [null])[0] === schemaDigest; } catch { /* new index */ }
   // An existing database must be an index: one with tables but not this tool's metadata and core tables is someone else's.
+  const objects = () => db.rows("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").length;
   let tables = db.rows("SELECT name FROM sqlite_master WHERE type='table'").map((r) => r[0]);
-  if (!tables.length) {
+  if (!objects() && !lock) {
+    lock = "upgrade"; // a reader that finds an empty database sets it up under the lock, like any writer
+    lockIndex(indexDir, lock);
+  }
+  if (!objects()) {
     // A new index: its schema and metadata are written in one transaction, so a first run that stops part way leaves
     // an empty database, never a half-made one that could not be told from someone else's.
     db.exec("BEGIN IMMEDIATE");
@@ -655,7 +660,7 @@ function connect(indexDir, { create = false, lock = null } = {}) {
   const ours = () => ["meta", "package", "edge", "coverage"].every((t) => tables.includes(t)) &&
     /^\d+\.\d+\.\d+$/.test(S((db.one("SELECT value FROM meta WHERE key='tool_version'") || [""])[0])) &&
     /^\d+$/.test(S((db.one("SELECT value FROM meta WHERE key='schema_version'") || [""])[0]));
-  const cols = (t) => (tables.includes(t) ? db.rows(`PRAGMA table_info(${t})`).map((r) => r[1]) : []);
+  const cols = (t) => (tables.includes(t) ? db.rows("SELECT name FROM pragma_table_info(?)", t).map((r) => r[0]) : []);
   if (!(ours() && ["package_id", "version"].every((c) => cols("package").includes(c) && cols("edge").includes(c)))) {
     db.close();
     throw new Exit(`${path.join(indexDir, "index.db")} is a SQLite database, but not an automation-index index; refusing to change it.`);
@@ -2345,20 +2350,26 @@ function portableComponent(c) {
 // so it never collides with a project file. A cache hit needs it to match, so a copy from a read that was rolled back,
 // or one someone changed, is rebuilt.
 const MARKS = "marks";
-function treeSummary(dir) {
-  const out = [];
+/** { list, tree }: a hash of the paths and sizes (cheap, from stat), and a hash of every file's contents, so an
+ * edit that keeps size and modification time is still seen. `expectList` stops early, before reading any contents,
+ * when the paths or sizes already differ; a file larger than any copied one is never read. */
+function treeSummary(dir, expectList = null) {
+  const files = [];
   const walk = (d, rel) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
       const r = rel ? `${rel}/${e.name}` : e.name;
       if (e.isDirectory()) walk(path.join(d, e.name), r);
-      else if (e.isFile()) {
-        // By content: an edit that keeps size and modification time (a restore, a careful copy) is still seen.
-        out.push(`${r}\u0000${sha256(fs.readFileSync(path.join(d, e.name)))}`);
-      }
+      else if (e.isFile()) files.push([r, fs.statSync(path.join(d, e.name)).size]);
+      else files.push([r, -1]); // a link or other entry: never part of a copy
     }
   };
   walk(dir, "");
-  return sha256(Buffer.from(out.sort(cmpStr).join("\n")));
+  files.sort((x, y) => cmpStr(x[0], y[0]));
+  const list = sha256(Buffer.from(files.map(([r, n]) => `${r}\u0000${n}`).join("\n")));
+  if ((expectList !== null && list !== expectList) || files.some(([, n]) => n < 0 || n > MAX_FILE_BYTES)) return { list, tree: null };
+  const h = crypto.createHash("sha256");
+  for (const [r] of files) h.update(`${r}\u0000`).update(crypto.createHash("sha256").update(fs.readFileSync(path.join(dir, ...r.split("/")))).digest());
+  return { list, tree: h.digest("hex") };
 }
 const TREE_LEFTOVER = /^(.+_[0-9a-f]{10})\.(old|partial)-(\d+)$/;
 function recoverTrees(srcDir) {
@@ -2427,7 +2438,7 @@ function writeTree(indexDir, pkg, ver, files, digest) {
     throw e;
   }
   try {
-    fs.writeFileSync(mark, JSON.stringify({ digest, tree: treeSummary(dest) }), { flag: "wx" });
+    fs.writeFileSync(mark, JSON.stringify({ digest, ...treeSummary(dest) }), { flag: "wx" });
   } catch (e) { // the new copy has no mark: put the previous copy back (its own mark was removed, so it is rebuilt later)
     removeEntry(dest);
     if (hadOld) fs.renameSync(old, dest);
@@ -2653,7 +2664,9 @@ function extractOne(db, indexDir, p, kind = "process", origin = "download", forc
     const tree = path.join(indexDir, "src", srcDirName(pkg, ver));
     try {
       const m = JSON.parse(fs.readFileSync(path.join(indexDir, MARKS, srcDirName(pkg, ver)), "utf8"));
-      return m.digest === digest && m.tree === treeSummary(tree);
+      if (m.digest !== digest || !m.list || !m.tree) return false;
+      const now = treeSummary(tree, m.list);
+      return now.list === m.list && now.tree === m.tree;
     } catch { return false; }
   };
   if (prev && prev[0] === digest && prev[1] === EXTRACTOR_VERSION && prevBasis === basis && prevStatus !== "stale" && !force && treeOk()) {
@@ -4602,9 +4615,15 @@ function planWrites(file, sql) {
   const ro = new DatabaseSync(file, { readOnly: true });
   try {
     ro.exec("PRAGMA query_only = ON");
-    return ro.prepare("EXPLAIN " + sql.trim().replace(/;\s*$/, "")).all().some((r) => WRITE_OPCODES.has(r.opcode));
-  } catch {
-    return false; // not compilable here (for example a table an upgrade adds): the read-only connection still refuses writes
+    let plan;
+    try {
+      plan = ro.prepare("EXPLAIN " + sql.trim().replace(/;\s*$/, "")).all();
+    } catch (e) {
+      // Not compiled, so not checked: it is not run, and the index is not upgraded for it.
+      throw new Exit(`query: the statement does not compile against this index (${e.message}). If the index is from an earlier version, ` +
+        "run `status` once to upgrade it, then retry.");
+    }
+    return plan.some((r) => WRITE_OPCODES.has(r.opcode));
   } finally {
     ro.close();
   }
@@ -4940,10 +4959,16 @@ function checkOut(out, indexDir, db) {
     try { r = fs.realpathSync(fp); } catch { continue; }
     if (isWithin(r, real)) throw new Exit(`${out} is an input of this index (${fp}); write the export somewhere else.`);
   }
+  // A path an earlier version stored as given (relative) cannot be resolved now: its name alone is enough to refuse.
+  for (const [fp] of db.rows("SELECT DISTINCT file_path FROM package WHERE file_path IS NOT NULL")) {
+    if (!path.isAbsolute(fp) && path.basename(fp).toLowerCase() === path.basename(real).toLowerCase()) {
+      throw new Exit(`${out} may be an input of this index (recorded as ${fp}); write the export somewhere else.`);
+    }
+  }
   if (st && !/\.(jsonl|json|sarif)$/i.test(out)) throw new Exit(`${out} exists and is not an export file (.jsonl, .json, .sarif); an export never replaces it.`);
   if (st) { // never over a file of a project, whether or not this index recorded it
-    for (let dir = path.dirname(path.resolve(out)); ; dir = path.dirname(dir)) {
-      if (fs.existsSync(path.join(dir, "project.json")) || fs.existsSync(path.join(dir, "Project.json"))) {
+    for (let dir = path.dirname(real); ; dir = path.dirname(dir)) {
+      if (hasProjectJson(dir)) {
         throw new Exit(`${out} is inside a project folder (${dir}); write the export somewhere else.`);
       }
       if (path.dirname(dir) === dir) break;

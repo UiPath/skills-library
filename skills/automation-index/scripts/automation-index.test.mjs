@@ -3507,3 +3507,84 @@ describe("full review, seventh pass", () => {
     assert.equal(fs.realpathSync(path.dirname(row.file_path)), fs.realpathSync(a));
   });
 });
+
+describe("full review, eighth pass", () => {
+  let tmp;
+  const act = `<Activity ${NS}><Sequence sap2010:WorkflowViewState.IdRef="S1"/></Activity>`;
+  const proj = (dir, name) => {
+    write(path.join(dir, "project.json"), JSON.stringify({ name, main: "Main.xaml", targetFramework: "Portable" }));
+    write(path.join(dir, "Main.xaml"), act);
+  };
+  const count = (file, sql) => {
+    const db = new DatabaseSync(file);
+    try { return db.prepare(sql).get().n; } finally { db.close(); }
+  };
+  before(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-pass8-"));
+  });
+
+  test("a database holding only someone's view is refused; a reader sets up an empty database only under the lock", () => {
+    const v = path.join(tmp, "view");
+    fs.mkdirSync(v);
+    const f = new DatabaseSync(path.join(v, "index.db"));
+    f.exec("CREATE VIEW v_process_edge AS SELECT 'theirs' AS sample");
+    f.close();
+    assert.equal(run(v, "status").status, 1);
+    assert.equal(count(path.join(v, "index.db"), "SELECT count(*) n FROM sqlite_master"), 1);
+    const e = path.join(tmp, "empty");
+    fs.mkdirSync(e);
+    new DatabaseSync(path.join(e, "index.db")).close();
+    const holder = new DatabaseSync(path.join(e, "index.lock"));
+    holder.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS held (pid INTEGER); INSERT INTO held VALUES (1)");
+    try {
+      assert.equal(run(e, "status").status, 1); // the lock is held: nothing is set up
+      assert.equal(count(path.join(e, "index.db"), "SELECT count(*) n FROM sqlite_master"), 0);
+    } finally {
+      holder.close();
+    }
+    assert.equal(run(e, "status").status, 0);
+  });
+
+  test("query: a statement that does not compile stops before an upgrade", () => {
+    const d = path.join(tmp, "q");
+    proj(path.join(d, "src", "A"), "A");
+    const ix = path.join(d, "ix");
+    assert.equal(run(ix, "extract", "--source", path.join(d, "src")).status, 0);
+    const db = openDb(ix);
+    db.prepare("UPDATE meta SET value='an-earlier-revision' WHERE key='schema_digest'").run();
+    db.close();
+    const r = run(ix, "query", "SELECT no_such_column FROM package");
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /does not compile against this index/);
+    assert.equal(count(path.join(ix, "index.db"), "SELECT count(*) n FROM meta WHERE key='schema_digest' AND value='an-earlier-revision'"), 1);
+  });
+
+  test("export: a project manifest in any case, and an input an earlier version recorded by name only, are never written over", () => {
+    const d = path.join(tmp, "exp");
+    proj(path.join(d, "src", "A"), "A");
+    const ix = path.join(d, "ix");
+    assert.equal(run(ix, "extract", "--source", path.join(d, "src")).status, 0);
+    const other = path.join(d, "unindexed", "B");
+    write(path.join(other, "PROJECT.JSON"), "{}");
+    write(path.join(other, "Data", "Settings.json"), "{}");
+    assert.equal(run(ix, "export", "--out", path.join(other, "Data", "Settings.json")).status, 1);
+    const legacy = path.join(d, "elsewhere", "P.json");
+    write(legacy, "a supplied archive with an odd name");
+    const db = openDb(ix);
+    db.prepare("INSERT INTO package (package_id, version, kind, origin, file_path) VALUES ('Old', '1', 'process', 'supplied', 'P.json')").run();
+    db.close();
+    assert.equal(run(ix, "export", "--out", legacy).status, 1);
+    assert.equal(fs.readFileSync(legacy, "utf8"), "a supplied archive with an odd name");
+  });
+
+  test("a copy with an extra file is rebuilt", () => {
+    const d = path.join(tmp, "extra");
+    proj(path.join(d, "src", "A"), "A");
+    const ix = path.join(d, "ix");
+    assert.equal(run(ix, "extract", "--source", path.join(d, "src")).status, 0);
+    const tree = path.join(ix, "src", fs.readdirSync(path.join(ix, "src"))[0]);
+    fs.writeFileSync(path.join(tree, "unrelated.bin"), Buffer.alloc(1024));
+    assert.equal(run(ix, "extract", "--source", path.join(d, "src")).status, 0);
+    assert.ok(!fs.existsSync(path.join(tree, "unrelated.bin")));
+  });
+});
