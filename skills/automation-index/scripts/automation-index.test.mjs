@@ -3727,3 +3727,132 @@ describe("full review, eleventh pass", () => {
     chk.close();
   });
 });
+
+describe("full review, fourteenth pass", () => {
+  let tmp;
+  const act = `<Activity ${NS}><Sequence sap2010:WorkflowViewState.IdRef="S1"/></Activity>`;
+  const proj = (dir, name) => {
+    write(path.join(dir, "project.json"), JSON.stringify({ name, main: "Main.xaml", targetFramework: "Portable" }));
+    write(path.join(dir, "Main.xaml"), act);
+  };
+  const tables = (file) => {
+    const db = new DatabaseSync(file);
+    try { return db.prepare("SELECT count(*) n FROM sqlite_master").get().n; } finally { db.close(); }
+  };
+  before(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-pass14-"));
+    proj(path.join(tmp, "src", "A"), "A");
+  });
+
+  test("databases that are doubtful are refused before the lock: not SQLite, marked by another program, newer, hard-linked", () => {
+    const cases = {
+      text: (f) => fs.writeFileSync(f, "just text, not a database at all"),
+      marked: (f) => { const d = new DatabaseSync(f); d.exec("PRAGMA application_id = 1234; PRAGMA user_version = 7"); d.close(); },
+      wal: (f) => { const d = new DatabaseSync(f); d.exec("PRAGMA journal_mode = WAL; CREATE TABLE notes (x)"); d.close(); },
+    };
+    for (const [name, make] of Object.entries(cases)) {
+      const dir = path.join(tmp, name);
+      fs.mkdirSync(dir);
+      make(path.join(dir, "index.db"));
+      const before = fs.readFileSync(path.join(dir, "index.db"));
+      assert.equal(run(dir, "extract", "--source", path.join(tmp, "src")).status, 1, name);
+      assert.ok(!fs.existsSync(path.join(dir, "index.lock")), `${name}: no lock taken`);
+      assert.ok(fs.readFileSync(path.join(dir, "index.db")).equals(before), `${name}: unchanged`);
+      for (const side of ["index.db-wal", "index.db-shm"]) assert.ok(!fs.existsSync(path.join(dir, side)), `${name}: ${side} created`);
+    }
+    const ix = path.join(tmp, "ix-newer");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    const w = openDb(ix);
+    w.prepare("UPDATE meta SET value='99' WHERE key='schema_version'").run();
+    w.close();
+    assert.equal(run(ix, "status").status, 1); // written by a newer version
+    const ix2 = path.join(tmp, "ix-linked");
+    assert.equal(run(ix2, "extract", "--source", path.join(tmp, "src")).status, 0);
+    fs.linkSync(path.join(ix2, "index.db"), path.join(tmp, "backup-of-index.db"));
+    assert.equal(run(ix2, "status").status, 1);
+  });
+
+  test("--index-dir and export --out are used as the file system resolves them", () => {
+    const real = path.join(tmp, "real");
+    fs.mkdirSync(path.join(real, "inner"), { recursive: true });
+    fs.symlinkSync(path.join(real, "inner"), path.join(tmp, "lnk"));
+    // tmp/lnk/.. is real/, not tmp/
+    const viaLink = path.join(tmp, "lnk") + "/../ix";
+    assert.equal(spawnSync(process.execPath, [SCRIPT, "--index-dir", viaLink, "extract", "--source", path.join(tmp, "src")], { encoding: "utf8", timeout: 120 * 1000 }).status, 0);
+    assert.ok(fs.existsSync(path.join(real, "ix", "index.db")));
+    assert.ok(!fs.existsSync(path.join(tmp, "ix", "index.db")));
+    const out = path.join(tmp, "lnk") + "/../exported.jsonl";
+    assert.equal(run(path.join(real, "ix"), "export", "--out", out).status, 0);
+    assert.ok(fs.existsSync(path.join(real, "exported.jsonl")));
+    assert.ok(!fs.existsSync(path.join(tmp, "exported.jsonl"))); // not where ".." would go as text
+  });
+
+  test("cards with names that sanitize alike stay apart; review refuses a report folder before replacing findings", () => {
+    const ix = path.join(tmp, "cards");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    const w = openDb(ix);
+    w.prepare("INSERT INTO process VALUES ('K1','C','f1','A__B','A','source:src/A','Process',NULL,NULL,1,0,NULL,'[]',NULL,NULL)").run();
+    w.prepare("INSERT INTO process VALUES ('K2','B__C','f2','A','A','source:src/A','Process',NULL,NULL,1,0,NULL,'[]',NULL,NULL)").run();
+    w.prepare("INSERT INTO finding (rule, severity, subject) VALUES ('AI-KEEP', 'Info', 'kept')").run();
+    w.close();
+    assert.equal(run(ix, "cards").status, 0);
+    const names = fs.readFileSync(path.join(ix, "cards", ".cards-written"), "utf8").split("\n").filter(Boolean);
+    assert.equal(new Set(names).size, names.length);
+    assert.ok(names.filter((n) => /^A__B__C/.test(n)).length === 2, names.join());
+    write(path.join(ix, "reports", `review-${new Date().toISOString().slice(0, 10)}.md`, "notes.txt"), "mine");
+    assert.equal(run(ix, "review").status, 1);
+    const db = openDb(ix);
+    assert.equal(db.prepare("SELECT count(*) n FROM finding WHERE rule='AI-KEEP'").get().n, 1); // findings not replaced
+    db.close();
+  });
+
+  test("extract checks its inputs before recovering anything; analyze copies no links", () => {
+    const ix = path.join(tmp, "inputs");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    const tree = fs.readdirSync(path.join(ix, "src"))[0];
+    write(path.join(ix, "src", `${tree}.partial-12345`, "kept.txt"), "kept"); // a leftover recovery would remove
+    assert.equal(run(ix, "extract", "--nupkg", path.join(tmp, "no-such.nupkg")).status, 1);
+    assert.ok(fs.existsSync(path.join(ix, "src", `${tree}.partial-12345`, "kept.txt")));
+    fs.rmSync(path.join(ix, "src", `${tree}.partial-12345`), { recursive: true });
+    const outside = path.join(tmp, "outside-secret.txt");
+    fs.writeFileSync(outside, "outside");
+    fs.symlinkSync(outside, path.join(ix, "src", tree, "linked.txt"));
+    const log = path.join(tmp, "analyze.log");
+    const fake = path.join(tmp, "fake-analyze.mjs");
+    fs.writeFileSync(fake, `import fs from "node:fs";
+const args = process.argv.slice(2);
+const dir = args[args.indexOf("analyze") + 1];
+fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(fs.readdirSync(dir)));
+console.log(JSON.stringify({ Result: "Success", Data: { Findings: [], Summary: { Error: 0, Warning: 0, Information: 0 } } }));`);
+    assert.equal(run(ix, "analyze", "--uip", fake).status, 0);
+    assert.ok(!JSON.parse(fs.readFileSync(log, "utf8")).includes("linked.txt"));
+  });
+
+  test("a crawl that cannot log in opens no index; a download attempt never inherits the last one's bytes", () => {
+    const d = path.join(tmp, "dl");
+    fs.mkdirSync(d);
+    const notLogged = path.join(d, "nologin.mjs");
+    fs.writeFileSync(notLogged, `console.log(JSON.stringify({ Result: "Success", Data: { Status: "Logged out" } }));`);
+    const ix0 = path.join(d, "ix0");
+    assert.equal(run(ix0, "crawl", "--uip", notLogged).status, 1);
+    assert.ok(!fs.existsSync(ix0));
+    const pk = path.join(d, "P.nupkg");
+    nupkg(pk, "P", "1.0.0", { "project.json": JSON.stringify({ name: "P", main: "Main.xaml" }), "Main.xaml": act });
+    const fake = path.join(d, "fake.mjs");
+    fs.writeFileSync(fake, `import fs from "node:fs";
+const args = process.argv.slice(2).filter((x, i, all) => x !== "--output" && all[i - 1] !== "--output");
+const a = args.join(" ");
+const ok = (Data) => console.log(JSON.stringify({ Result: "Success", Data, Pagination: { HasMore: false } }));
+if (a.startsWith("login status")) ok({ Status: "Logged in" });
+else if (a.startsWith("or folders list")) ok([{ Key: "f1", Path: "East" }]);
+else if (a.startsWith("or processes list")) ok([{ Key: "k1", Name: "P", FolderKey: "f1", OrganizationUnitFullyQualifiedName: "East", ProcessKey: "P", ProcessVersion: "1.0.0", FeedId: "x" }]);
+else if (a.startsWith("or packages download") && a.includes("--feed-id")) { fs.writeFileSync(args[args.indexOf("-d") + 1], "PK partial"); console.log(JSON.stringify({ Result: "Failure", Message: "connection reset" })); }
+else if (a.startsWith("or packages download")) ok({ FeedId: "x" }); // reports the right feed, writes nothing
+else ok([]);`);
+    const ix = path.join(d, "ix");
+    assert.equal(run(ix, "crawl", "--uip", fake, "--skip-libraries", "--skip-jobs").status, 0);
+    const db = openDb(ix);
+    assert.equal(db.prepare("SELECT status FROM coverage WHERE package_id='P' AND stage='download'").get().status, "download_failed");
+    db.close();
+  });
+});

@@ -627,7 +627,7 @@ function isOwnIndexDb(conn) {
   if (!["meta", "package", "edge", "coverage"].every((t) => tables.includes(t))) return false;
   const meta = (k) => String((conn.prepare("SELECT value FROM meta WHERE key=?").get(k) || {}).value ?? "");
   const cols = (t) => conn.prepare("SELECT name FROM pragma_table_info(?)").all(t).map((r) => r.name);
-  return /^\d+\.\d+\.\d+$/.test(meta("tool_version")) && /^\d+$/.test(meta("schema_version")) &&
+  return /^\d+\.\d+\.\d+$/.test(meta("tool_version")) && /^\d+$/.test(meta("schema_version")) && Number(meta("schema_version")) <= SCHEMA_VERSION &&
     ["package_id", "version"].every((c) => cols("package").includes(c) && cols("edge").includes(c));
 }
 
@@ -658,13 +658,27 @@ function connect(indexDir, { create = false, lock = null } = {}) {
   // The same goes for a database that is someone else's: both are found read-only, before any lock file is written.
   if (fst && fst.size > 0) {
     let empty = false, foreign = false;
-    try {
-      const peek = new DatabaseSync(file, { readOnly: true });
+    const lst = fs.lstatSync(file);
+    if (lst.isSymbolicLink()) throw new Exit(`${file} is a symbolic link; refusing to open it. Remove it and retry.`);
+    if (lst.nlink > 1) throw new Exit(`${file} has other hard links; writing to it would change those files too. Copy it instead.`);
+    // The header first: not SQLite, or a WAL database (this tool never uses WAL, and reading one can create files),
+    // is someone else's, refused without opening it.
+    const head = Buffer.alloc(100);
+    const fd = fs.openSync(file, "r");
+    try { fs.readSync(fd, head, 0, 100, 0); } finally { fs.closeSync(fd); }
+    if (head.toString("latin1", 0, 16) !== "SQLite format 3\u0000" || head[18] === 2 || head[19] === 2) foreign = true;
+    else {
       try {
-        empty = !peek.prepare("SELECT 1 FROM sqlite_master WHERE substr(name, 1, 7) <> 'sqlite_' LIMIT 1").get();
-        if (!empty) foreign = !isOwnIndexDb(peek);
-      } finally { peek.close(); }
-    } catch { /* not readable as SQLite: refused below as not an index */ }
+        const peek = new DatabaseSync(file, { readOnly: true });
+        try {
+          empty = !peek.prepare("SELECT 1 FROM sqlite_master WHERE substr(name, 1, 7) <> 'sqlite_' LIMIT 1").get();
+          const appId = peek.prepare("PRAGMA application_id").get()?.application_id ?? 0;
+          const userVer = peek.prepare("PRAGMA user_version").get()?.user_version ?? 0;
+          if (empty && (appId || userVer)) foreign = true; // marked by another program
+          else if (!empty) foreign = !isOwnIndexDb(peek);
+        } finally { peek.close(); }
+      } catch { foreign = true; } // a check that cannot be made is a refusal, never a pass
+    }
     if (empty) newIndexFolderCheck(indexDir);
     if (foreign) throw new Exit(`${file} is a SQLite database, but not an automation-index index; refusing to change it.`);
   }
@@ -3048,12 +3062,12 @@ async function cmdCrawl(a) {
   // Checked before the index is opened, so a bad value never leaves a half-done crawl behind.
   if (!(a.jobsDays > 0)) throw new Exit("--jobs-days must be a positive number of days");
   if (!(a.maxJobs >= 0)) throw new Exit("--max-jobs must be 0 (no limit) or a positive number");
-  const db = connect(a.indexDir, { create: true, lock: "crawl" });
   const uip = new Uip(a.uip, a.profile);
   const st = uip.run("login", "status").Data || {};
   if (st.Status !== "Logged in") {
     throw new Exit("Not logged in. A human runs `uip login` (ideally with a read-only external app); this tool never logs in by itself.");
   }
+  const db = connect(a.indexDir, { create: true, lock: "crawl" }); // only once the CLI and the login are known to work
   // An index holds one tenant: packages, sources and facts from another would be mixed with this one's.
   // The stable ids are compared when the CLI gives them (names can be renamed, and two tenants can share a name).
   const tenant = `${S(st.Organization)}/${S(st.Tenant)}`;
@@ -3244,7 +3258,8 @@ async function cmdCrawl(a) {
   }
   /** Download into `dest`; returns { feed } (the feed the bytes came from) or { err }. */
   const download = (pid, ver, { feed, fks }, dest) => {
-    const get = (extra) => uip.run("or", "packages", "download", `${pid}:${ver}`, ...extra, "-d", dest);
+    // Each attempt starts from nothing, so a failed attempt's partial file is never taken for the next one's result.
+    const get = (extra) => { removeEntry(dest); return uip.run("or", "packages", "download", `${pid}:${ver}`, ...extra, "-d", dest); };
     const wrote = () => fs.existsSync(dest) && fs.statSync(dest).size > 0;
     let last = "";
     if (feed) {
@@ -3291,7 +3306,7 @@ async function cmdCrawl(a) {
     return sha256(fs.readFileSync(f));
   };
   for (const { pid, ver, sources } of byPkg.values()) {
-    const dest = path.join(pkgDir, safeName(`${pid}@${ver}`) + ".nupkg");
+    const dest = path.join(pkgDir, (/^lib__/i.test(safeName(`${pid}@${ver}`)) ? "pkg__" : "") + safeName(`${pid}@${ver}`) + ".nupkg"); // lib__ is the libraries' prefix
     try { if (fs.lstatSync(dest).isSymbolicLink()) fs.unlinkSync(dest); } catch { /* absent */ }
     const list = [...sources.entries()];
     const sourceSet = list.map(([k]) => k).sort(cmpStr).join(", ");
@@ -3492,20 +3507,39 @@ function downloadLibraries(db, uip, pkgDir, attempt) {
       continue;
     }
     const dest = path.join(pkgDir, "lib__" + safeName(`${name}@${ver}`) + ".nupkg");
-    try { if (fs.lstatSync(dest).isSymbolicLink()) fs.unlinkSync(dest); } catch { /* absent */ }
-    if (fs.existsSync(dest) && fs.statSync(dest).size > 0) continue; // already read in the first pass
+    const isZip = (f) => {
+      try {
+        const st = fs.lstatSync(f);
+        if (!st.isFile() || st.size < 22) return false;
+        const b = Buffer.alloc(2);
+        const fd = fs.openSync(f, "r");
+        try { fs.readSync(fd, b, 0, 2, 0); } finally { fs.closeSync(fd); }
+        return b.toString("latin1") === "PK";
+      } catch { return false; }
+    };
+    if (isZip(dest)) continue; // a whole package from an earlier crawl (read in the first pass)
+    // Downloaded to a temporary name and moved into place only when it is a package: an empty, partial or linked
+    // file at the destination is never written through.
+    const tmp = `${dest}.download`;
     let ok = false;
     let last = "";
     for (const extra of [[], ...feeds.map((f) => ["--feed-id", f])]) {
+      removeEntry(tmp);
       try {
-        uip.run("or", "libraries", "download", `${name}:${ver}`, ...extra, "-d", dest);
-        ok = true;
-        break;
+        uip.run("or", "libraries", "download", `${name}:${ver}`, ...extra, "-d", tmp);
+        if (isZip(tmp)) {
+          removeEntry(dest);
+          fs.renameSync(tmp, dest);
+          ok = true;
+          break;
+        }
+        last = "the CLI reported success but wrote no package";
       } catch (e) {
         if (!(e instanceof UipError)) throw e;
         last = e.message;
       }
     }
+    removeEntry(tmp);
     coverage(db, name, ver, "download", ok ? "ok" : "download_failed", ok ? "" : last);
     log(`  ${ok ? "ok " : "ERR"} library ${name}@${ver}`);
     if (ok) want(depsOf(dest));
@@ -3535,6 +3569,9 @@ function solutionOf(p, root) {
 const SKIP_DIRS_IN_SOURCE = new Set([".local", ".git", "node_modules", ".objects", ".settings", ".tmh", ".screenshots", ".venv", "__pycache__"]);
 
 function cmdExtract(a) {
+  // Inputs are checked before the index is opened or anything in it is recovered or removed.
+  for (const d0 of a.nupkg || []) if (!fs.existsSync(path.resolve(d0))) throw new Exit(`No such file or folder: ${d0}`);
+  for (const d of a.source || []) if (!fs.existsSync(d) || !fs.statSync(d).isDirectory()) throw new Exit(`No such folder: ${d}`);
   const db = connect(a.indexDir, { create: true, lock: "extract" });
   recoverTrees(indexSubdir(a.indexDir, "src")); // refuse a linked src/ before anything is written; finish stopped swaps
   EXCLUDED_REAL.add(fs.realpathSync(a.indexDir)); // an index inside a source tree is never read as source
@@ -3688,7 +3725,9 @@ function cmdAnalyze(a) {
     }
     const copy = fs.mkdtempSync(path.join(work, safeName(pkg).slice(0, 40) + "-"));
     try {
-      fs.cpSync(src, path.join(copy, "p"), { recursive: true });
+      // Links are not copied: the analyzer works on the copy alone and can neither read nor write outside it.
+      if (fs.lstatSync(src).isSymbolicLink()) throw new Exit(`${src} is a link; run extract again.`);
+      fs.cpSync(src, path.join(copy, "p"), { recursive: true, filter: (from) => !fs.lstatSync(from).isSymbolicLink() });
       const args = ["rpa", "analyze", path.join(copy, "p")];
       if (a.policyFile) args.push("--policy-file", a.policyFile, "--policy-file-type", a.policyFileType);
       if (a.governanceProduct) args.push("--governance-product", a.governanceProduct);
@@ -4011,9 +4050,13 @@ function code(x) {
 }
 
 function cmdReview(a) {
+  // Everything that can refuse the run is checked before findings are replaced.
+  const restrictions = a.restrictions ? JSON.parse(fs.readFileSync(a.restrictions, "utf8")) : null;
+  const today = path.join(a.indexDir, "reports", `review-${now().slice(0, 10)}.md`);
+  if (fs.lstatSync(today, { throwIfNoEntry: false })?.isDirectory()) throw new Exit(`${today} is a folder; refusing to replace it with a report. Move it and retry.`);
   const db = connect(a.indexDir, { lock: "review" });
   const ctx = {};
-  if (a.restrictions) ctx.restrictions = JSON.parse(fs.readFileSync(a.restrictions, "utf8"));
+  if (restrictions) ctx.restrictions = restrictions;
   db.run("DELETE FROM finding");
   const ts = now();
   const procsByPkg = new Map();
@@ -4253,13 +4296,20 @@ function cmdCards(a) {
   const listed = mst && mst.isFile() ? fs.readFileSync(manifest, "utf8").split("\n").filter(cardName) : fs.readdirSync(d).filter(cardName);
   const previous = listed.filter(isCardFile);
   const pending = [];
-  const writeCard = (fn, text) => pending.push([fn, text]);
+  const used = new Set();
+  // Two automations whose names sanitize alike ("A__B" in "C", "A" in "B__C") get distinct files.
+  const writeCard = (fn, text, key) => {
+    let name = fn;
+    if (used.has(name.toLowerCase())) name = fn.replace(/\.md$/, `_${crypto.createHash("sha1").update(String(key), "utf8").digest("hex").slice(0, 8)}.md`);
+    used.add(name.toLowerCase());
+    pending.push([name, text]);
+    return name;
+  };
   const index = ["# Automation index\n", coverageText(db), "", "## Automations\n", "| Automation | Folder | Package | Sources | Runs | Card |", "|---|---|---|---|---|---|"];
   const done = new Set();
   const runsOk = jobsCurrent(db);
   for (const proc of db.objects("SELECT * FROM process ORDER BY folder_path, name")) {
-    const fn = safeName(`${proc.folder_path || "nofolder"}__${proc.name}`) + ".md";
-    writeCard(fn, cardFor(db, a.indexDir, proc.package_id, proc.version, proc));
+    const fn = writeCard(safeName(`${proc.folder_path || "nofolder"}__${proc.name}`) + ".md", cardFor(db, a.indexDir, proc.package_id, proc.version, proc), proc.key);
     done.add(proc.package_id + "\u0000" + proc.version);
     const hs = db.one("SELECT has_sources FROM package WHERE package_id=? AND version=?", proc.package_id, proc.version);
     const runs = runsOk ? db.one("SELECT sum(runs) FROM job_summary WHERE process_key=upper(?)", proc.key)[0] || 0 : "unknown";
@@ -4269,8 +4319,7 @@ function cmdCards(a) {
   if (rest.length) {
     index.push("", "## Packages not deployed as a process (libraries, supplied packages, source folders)\n", "| Package | Kind | Card |", "|---|---|---|");
     for (const [pkg, ver, kind] of rest) {
-      const fn = safeName(`pkg__${pkg}@${ver}`) + ".md";
-      writeCard(fn, cardFor(db, a.indexDir, pkg, ver));
+      const fn = writeCard(safeName(`pkg__${pkg}@${ver}`) + ".md", cardFor(db, a.indexDir, pkg, ver), `${pkg}@${ver}`);
       index.push(`| ${md(pkg)}@${md(ver)} | ${S(kind)} | [card](cards/${fn}) |`);
     }
   }
@@ -5009,7 +5058,9 @@ function checkOut(out, indexDir, db) {
   try { st = fs.lstatSync(out); } catch { /* new file */ }
   if (st && (st.isSymbolicLink() || !st.isFile())) throw new Exit(`${out} is a symbolic link or not a file; refusing to write through it.`);
   if (st && st.nlink > 1) throw new Exit(`${out} has other hard links; writing to it would change those files too. Choose another --out.`);
-  const real = path.join(fs.realpathSync(path.dirname(path.resolve(out))), path.basename(out));
+  // The parent as the file system resolves it (a "link/.." in the argument is followed, not removed), and the export
+  // is written to exactly this path.
+  const real = path.join(fs.realpathSync.native(path.dirname(out)), path.basename(out));
   const ix = fs.realpathSync(indexDir);
   const rel = path.relative(ix, real);
   const inside = rel !== "" && isWithin(ix, real);
@@ -5034,6 +5085,7 @@ function checkOut(out, indexDir, db) {
   if (st && st.size > 0 && !isOwnExport(out, st.size)) {
     throw new Exit(`${out} exists and is not an export written by automation-index; an export never replaces it. Choose a new file.`);
   }
+  return real;
 }
 
 function cmdExport(a) {
@@ -5044,8 +5096,7 @@ function cmdExport(a) {
     const doc = a.format === "sarif" ? sarifLog(db, a.indexDir) : cyclonedx(db);
     const text = JSON.stringify(doc, null, 2) + "\n";
     if (a.out) {
-      checkOut(a.out, a.indexDir, db);
-      fs.writeFileSync(a.out, text, "utf8");
+      fs.writeFileSync(checkOut(a.out, a.indexDir, db), text, "utf8"); // the path that was checked, as resolved
       console.log(`${a.format} written to ${a.out}`);
     } else process.stdout.write(text);
     return;
@@ -5054,8 +5105,7 @@ function cmdExport(a) {
   const lines = rows.map(([pkg, ver]) => JSON.stringify(fingerprint(db, pkg, ver)));
   const out = lines.join("\n") + (lines.length ? "\n" : "");
   if (a.out) {
-    checkOut(a.out, a.indexDir, db);
-    fs.writeFileSync(a.out, out, "utf8");
+    fs.writeFileSync(checkOut(a.out, a.indexDir, db), out, "utf8");
     console.log(`${lines.length} fingerprints written to ${a.out}`);
   } else {
     process.stdout.write(out);
@@ -5698,6 +5748,17 @@ function commandUsage(name) {
   return lines.join("\n");
 }
 
+/** --index-dir as the file system resolves it: "link/.." is the link's parent, not the folder lexically above. The
+ * longest existing prefix is resolved and the rest appended, so checks and writes always use the same folder. */
+function realIndexDir(dir) {
+  // path.resolve would drop "link/.." as text; realpath follows it as the file system does. A folder that does not
+  // exist yet keeps its last part, below its resolved parent.
+  if (fs.existsSync(dir)) return fs.realpathSync.native(dir); // .native: the OS realpath; the JS one normalizes ".." as text first
+  const parent = path.dirname(dir);
+  if (parent === dir) return path.resolve(dir);
+  return path.join(realIndexDir(parent), path.basename(dir));
+}
+
 function parseCli(argv) {
   let indexDir = "automation-index";
   const rest = [];
@@ -5713,6 +5774,7 @@ function parseCli(argv) {
     console.log(usage());
     process.exit(cmdIdx < 0 && !rest.some((x) => x === "-h" || x === "--help") ? 2 : 0);
   }
+  indexDir = realIndexDir(indexDir);
   const name = rest[cmdIdx];
   const cmd = COMMANDS[name];
   if (!cmd) throw new Exit(`unknown command '${name}'\n\n${usage()}`);

@@ -27,7 +27,7 @@ Platform and CoE teams with hundreds of automations get questions like these: wh
 - Automation Cloud, Automation Cloud Public Sector and Automation Suite all work, because the script reads Orchestrator only through `uip`. Only the login differs: for Automation Suite or Public Sector, log in with `uip login --authority <PLATFORM_URL>`. So far it has been tested end to end only against Automation Cloud.
 - Without a login you can still index packages or source folders someone gives you.
 
-`SKILL_DIR` below is the folder that holds this file. `INDEX_DIR` is where the index lives; it defaults to `./automation-index`. Use a new or empty folder, and one per tenant: the script refuses to create an index in a folder that holds other files, and refuses a crawl of another tenant. `node SKILL_DIR/scripts/automation-index.mjs --help` lists every command and option.
+`SKILL_DIR` below is the folder that holds this file. `INDEX_DIR` is where the index lives; it defaults to `./automation-index`. Use a new or empty folder, and one per tenant, and keep your own files out of it (the tool replaces and removes files inside it): the script refuses to create an index in a folder that holds other files, and refuses a crawl of another tenant. `node SKILL_DIR/scripts/automation-index.mjs --help` lists every command and option.
 
 ## Instructions
 

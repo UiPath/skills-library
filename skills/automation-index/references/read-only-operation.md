@@ -45,7 +45,7 @@ A skill is guidance, and an agent can step outside it. Enforce read-only outside
 
 Treat `INDEX_DIR` like the source repository: same access controls, same retention. Do not paste rows from it into external services.
 
-The script refuses to write through symbolic links inside `INDEX_DIR` (`src/`, `packages/`, `work/`, `reports/`, `cards/`), and never reads `INDEX_DIR` back as source when it sits inside a source tree. It writes and deletes only what it owns:
+The script refuses to write through symbolic links inside `INDEX_DIR` (`src/`, `packages/`, `work/`, `reports/`, `cards/`), and never reads `INDEX_DIR` back as source when it sits inside a source tree. `INDEX_DIR` belongs to the tool: anything placed inside its `src/`, `packages/`, `marks/`, `work/`, `cards/` or `reports/` folders may be replaced or removed, and a re-export replaces edits made to an earlier export. Keep notes and other files outside it. Outside those folders, it writes and deletes only what it owns:
 
 - Only `crawl` and `extract` create an index, and only in a new or empty folder. A folder holding anything else is refused, and every other command refuses a folder with no index.
 - `cards` removes only files that are cards and that it listed as written last time (`cards/.cards-written`), never a folder, and never writes through a link. It checks `INDEX.md` and every card name before removing anything, and stops when a name is taken by a file it did not write.
