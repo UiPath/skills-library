@@ -621,24 +621,27 @@ function lockIndex(indexDir, cmd) {
   } catch { /* the note is only for messages */ }
 }
 
+/** A new index is set up only in a folder that holds nothing else (or cannot be listed: then not at all). */
+function newIndexFolderCheck(indexDir) {
+  let other = [];
+  try {
+    other = fs.readdirSync(indexDir).filter((f) => !NEW_INDEX_OK.has(f) && f !== "index.db" && !/^index\.db-(journal|wal|shm)$/.test(f));
+  } catch (e) {
+    if (e.code !== "ENOENT") throw new Exit(`Cannot list ${indexDir} (${e.code}) to check that it holds nothing else; the index is not created there.`);
+  }
+  if (other.length) {
+    throw new Exit(`${indexDir} is not empty and holds no index (it has ${other.slice(0, 3).join(", ")}${other.length > 3 ? ", …" : ""}). ` +
+      "Pass an empty or new folder as --index-dir; the index writes and deletes files inside it.");
+  }
+}
+
 /** Open the index. Only crawl and extract create one; every other command needs an index that exists.
  * Commands that write the index take its lock first. */
 function connect(indexDir, { create = false, lock = null } = {}) {
   const file = path.join(indexDir, "index.db");
   const fst = fs.statSync(file, { throwIfNoEntry: false });
-  if (!fst || fst.size === 0) { // no index yet (an empty index.db is no index either)
-    if (!fst && !create) throw new Exit(`No index at ${indexDir}. Run crawl and extract, or extract --source, first; or pass --index-dir.`);
-    let other = [];
-    try {
-      other = fs.readdirSync(indexDir).filter((f) => !NEW_INDEX_OK.has(f) && f !== "index.db" && !/^index\.db-(journal|wal|shm)$/.test(f));
-    } catch (e) {
-      if (e.code !== "ENOENT") throw new Exit(`Cannot list ${indexDir} (${e.code}) to check that it holds nothing else; the index is not created there.`);
-    }
-    if (other.length) {
-      throw new Exit(`${indexDir} is not empty and holds no index (it has ${other.slice(0, 3).join(", ")}${other.length > 3 ? ", …" : ""}). ` +
-        "Pass an empty or new folder as --index-dir; the index writes and deletes files inside it.");
-    }
-  }
+  if (!fst && !create) throw new Exit(`No index at ${indexDir}. Run crawl and extract, or extract --source, first; or pass --index-dir.`);
+  if (!fst || fst.size === 0) newIndexFolderCheck(indexDir); // an empty index.db is no index either
   fs.mkdirSync(indexDir, { recursive: true });
   if (lock) lockIndex(indexDir, lock);
   for (const f of ["index.db", "index.db-journal", "index.db-wal", "index.db-shm"]) {
@@ -660,6 +663,7 @@ function connect(indexDir, { create = false, lock = null } = {}) {
     lockIndex(indexDir, lock);
   }
   if (!objects()) {
+    newIndexFolderCheck(indexDir); // a database with no schema at all is set up only where a new index may go
     // A new index: its schema and metadata are written in one transaction, so a first run that stops part way leaves
     // an empty database, never a half-made one that could not be told from someone else's.
     db.exec("BEGIN IMMEDIATE");
@@ -4967,8 +4971,10 @@ function isOwnExport(file, size) {
   try {
     const doc = JSON.parse(text);
     if (Array.isArray(doc?.runs) && doc.runs.length && doc.runs.every((r) => r?.tool?.driver?.name === "automation-index")) return true; // SARIF
-    const tools = doc?.metadata?.tools?.components;
-    if (doc?.bomFormat === "CycloneDX" && Array.isArray(tools) && tools.length && tools.every((c) => c?.name === "automation-index")) return true;
+    // CycloneDX lists tools as components and services (1.5+), or as one array (earlier): every one must be ours.
+    const t = doc?.metadata?.tools;
+    const tools = Array.isArray(t) ? t : [...(t?.components || []), ...(t?.services || [])];
+    if (doc?.bomFormat === "CycloneDX" && tools.length && tools.every((c) => c?.name === "automation-index")) return true;
   } catch { /* not JSON */ }
   return false;
 }

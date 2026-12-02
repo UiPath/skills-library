@@ -3687,3 +3687,31 @@ describe("full review, tenth pass", () => {
     }
   });
 });
+
+describe("full review, eleventh pass", () => {
+  test("an inventory another service enriched is never replaced; a database with no schema is set up only in an empty folder", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-pass11-"));
+    write(path.join(tmp, "src", "A", "project.json"), JSON.stringify({ name: "A", main: "Main.xaml" }));
+    write(path.join(tmp, "src", "A", "Main.xaml"), `<Activity ${NS}><Sequence sap2010:WorkflowViewState.IdRef="S1"/></Activity>`);
+    const ix = path.join(tmp, "ix");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    const bom = path.join(tmp, "bom.json");
+    assert.equal(run(ix, "export", "--format", "cyclonedx", "--out", bom).status, 0);
+    const doc = JSON.parse(fs.readFileSync(bom, "utf8"));
+    doc.metadata.tools.services = [{ name: "inventory-service" }];
+    doc.components.push({ type: "library", name: "found-by-the-service" });
+    fs.writeFileSync(bom, JSON.stringify(doc));
+    assert.equal(run(ix, "export", "--format", "cyclonedx", "--out", bom).status, 1);
+    assert.ok(fs.readFileSync(bom, "utf8").includes("found-by-the-service"));
+    const busy = path.join(tmp, "busy");
+    write(path.join(busy, "project.json"), "{}");
+    const db = new DatabaseSync(path.join(busy, "index.db"));
+    db.exec("CREATE TABLE t (x INTEGER); DROP TABLE t; VACUUM"); // a valid SQLite file with no schema objects
+    db.close();
+    assert.ok(fs.statSync(path.join(busy, "index.db")).size > 0);
+    assert.equal(run(busy, "extract", "--source", path.join(tmp, "src")).status, 1);
+    const chk = new DatabaseSync(path.join(busy, "index.db"));
+    assert.equal(chk.prepare("SELECT count(*) n FROM sqlite_master").get().n, 0);
+    chk.close();
+  });
+});
