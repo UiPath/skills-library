@@ -4146,3 +4146,28 @@ describe("full review, seventeenth pass", () => {
     assert.ok(!fs.existsSync(name), "a damaged download is removed so the next crawl fetches it again");
   });
 });
+
+describe("full review, eighteenth pass", () => {
+  test("extract never deletes through a linked packages folder; a bare --uip name runs the file it checked", (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-pass18-"));
+    write(path.join(tmp, "src", "A", "project.json"), JSON.stringify({ name: "A", main: "Main.xaml" }));
+    write(path.join(tmp, "src", "A", "Main.xaml"), `<Activity ${NS}><Sequence sap2010:WorkflowViewState.IdRef="S1"/></Activity>`);
+    const ix = path.join(tmp, "ix");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    const other = path.join(tmp, "other-cache");
+    fs.mkdirSync(other);
+    const victim = path.join(other, "pkg__P@1_0123456789.nupkg");
+    fs.writeFileSync(victim, "not a package, and not the index's");
+    if (fs.existsSync(path.join(ix, "packages"))) fs.rmSync(path.join(ix, "packages"), { recursive: true });
+    if (!link(other, path.join(ix, "packages"))) return t.skip("needs folder links");
+    assert.equal(run(ix, "extract").status, 1);
+    assert.ok(fs.existsSync(victim));
+    if (process.platform === "win32") return;
+    // a bare name: checked and run from PATH, not from the current folder
+    const bin = path.join(tmp, "bin");
+    fs.mkdirSync(bin);
+    const r = spawnSync(process.execPath, [SCRIPT, "--index-dir", ix, "analyze", "--uip", "no-such-uip-anywhere"], { cwd: bin, encoding: "utf8", timeout: 120 * 1000, env: { ...process.env, PATH: bin } });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /no such file/);
+  });
+});

@@ -2983,9 +2983,11 @@ function which(cmd) {
 
 class Uip {
   constructor(binary = null, profile = null, timeout = 300) {
-    const bin = binary || which("uip");
+    // A bare name is looked up on PATH here, and that exact file is what is checked and run (spawn would search PATH
+    // itself and could start a different file from the one checked).
+    const bin = !binary ? which("uip") : /[\\/]/.test(binary) ? path.resolve(binary) : which(binary) || path.resolve(binary);
     if (!bin) throw new Exit("uip CLI not found on PATH. Install it or pass --uip PATH.");
-    if (binary && !(fs.existsSync(binary) && fs.statSync(binary).isFile())) throw new Exit(`--uip ${binary}: no such file. Pass the path of the uip CLI.`);
+    if (binary && !(fs.existsSync(bin) && fs.statSync(bin).isFile())) throw new Exit(`--uip ${binary}: no such file. Pass the path of the uip CLI.`);
     if (!/\.(c|m)?js$/i.test(bin) && !(process.platform === "win32" && /\.(cmd|bat|exe)$/i.test(bin))) {
       try { fs.accessSync(bin, fs.constants.X_OK); } catch { throw new Exit(`${bin} cannot be run (not executable). Pass the path of the uip CLI.`); }
     }
@@ -3652,7 +3654,10 @@ function cmdExtract(a) {
   EXCLUDED_REAL.add(fs.realpathSync(a.indexDir)); // an index inside a source tree is never read as source
   const inputs = [];
   const pkgDir = path.join(a.indexDir, "packages");
-  if (fs.existsSync(pkgDir) && fs.statSync(pkgDir).isDirectory()) {
+  // packages/ must be the index's own folder: through a link, a failed archive would be deleted somewhere else.
+  const pst = fs.lstatSync(pkgDir, { throwIfNoEntry: false });
+  if (pst && (pst.isSymbolicLink() || !pst.isDirectory())) throw new Exit(`${pkgDir} is a symbolic link or not a folder; refusing to read or delete through it.`);
+  if (pst) {
     for (const fn of fs.readdirSync(pkgDir, { withFileTypes: true }).filter((e) => e.isFile()).map((e) => e.name).sort(cmpStr)) {
       if (CACHE_NAME.test(fn)) inputs.push([path.join(pkgDir, fn), fn.startsWith("lib__") ? "library" : "process", "download", null, null]);
     }
