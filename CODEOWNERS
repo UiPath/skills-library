@@ -3,3 +3,4 @@
 
 # Per-skill owners are added below when a skill merges, one line per folder:
 # /skills/<name>/ @author-login @UiPath/skills-steward
+/skills/automation-index/ @roalexandru @UiPath/skills-steward

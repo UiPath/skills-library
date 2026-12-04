@@ -11,6 +11,8 @@ Thanks for sharing what you learned on real projects. This guide is the whole pr
 
 Does not belong here: changes to a core skill (names starting with `uipath-`). Open those in [UiPath/skills](https://github.com/UiPath/skills). Solution code, `.uipx` packages and real sample data do not belong either; a skill is instructions plus placeholder assets.
 
+A skill may also ship helper scripts in `scripts/`, for steps an agent cannot do reliably with `uip` alone. A helper script uses only the runtime's built-in modules, has tests next to it (`scripts/NAME.test.mjs`; `npm run validate` checks they exist, and `npm run test:skills` runs them), and `SKILL.md` says what it reads and writes. Automation projects for customers to run are still solution code.
+
 ## Add a skill
 
 1. Copy `templates/skill/` to `skills/<your-skill-name>/`.
