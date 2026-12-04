@@ -696,6 +696,15 @@ function connect(indexDir, { create = false, lock = null } = {}) {
   // included) is written in it.
   // The same goes for a database that is someone else's: both are found read-only, before any lock file is written.
   checkDbFile(indexDir);
+  // A run stopped mid-write leaves a hot rollback journal: a read-only open cannot roll it back, so the ownership
+  // check below would fail and the index would look like someone else's. Under the lock, one read-write open lets
+  // SQLite roll the interrupted transaction back; then the index is checked as usual.
+  const journal = fs.lstatSync(path.join(indexDir, "index.db-journal"), { throwIfNoEntry: false });
+  if (fst && fst.size > 0 && journal && journal.isFile() && journal.size > 0) {
+    lockIndex(indexDir, lock || "recover");
+    const rw = new DatabaseSync(file);
+    try { rw.prepare("SELECT count(*) FROM sqlite_master").get(); } finally { rw.close(); }
+  }
   if (fst && fst.size > 0) {
     let empty = false, foreign = false;
     {

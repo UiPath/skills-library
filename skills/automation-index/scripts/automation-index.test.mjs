@@ -1441,7 +1441,7 @@ describe("impact, version diff, SARIF and CycloneDX", () => {
     assert.ok(!JSON.stringify(s).includes("N3wS3cretValue"));
     // a finding on a source project points into the project folder, not the index copy
     const src = s.runs[0].results.find((r) => r.properties.package?.startsWith("Reader@") && r.locations?.[0].physicalLocation);
-    assert.ok(fileURLToPath(src.locations[0].physicalLocation.artifactLocation.uri).startsWith(fs.realpathSync(repo)) ||
+    assert.ok(fileURLToPath(src.locations[0].physicalLocation.artifactLocation.uri).startsWith(fs.realpathSync.native(repo)) ||
       fileURLToPath(src.locations[0].physicalLocation.artifactLocation.uri).startsWith(repo));
     // two secrets in one file are two alerts
     const secFp = s.runs[0].results.filter((r) => r.ruleId === "AI-SEC-001").map((r) => r.partialFingerprints["automationIndexFinding/v1"]);
@@ -1471,7 +1471,7 @@ describe("impact, version diff, SARIF and CycloneDX", () => {
     assert.equal(new Set(twins).size, 2);
     const r = s.runs[0].results.find((x) => x.properties.evidence === "link/Main.xaml:1");
     const uri = r.locations?.[0].physicalLocation?.artifactLocation.uri;
-    if (uri) assert.ok(fs.realpathSync(fileURLToPath(uri)).startsWith(fs.realpathSync(path.join(repo, "Reader")) + path.sep), uri);
+    if (uri) assert.ok(fs.realpathSync.native(fileURLToPath(uri)).startsWith(fs.realpathSync.native(path.join(repo, "Reader")) + path.sep), uri);
     assert.equal(run(ix, "review").status, 0);
   });
 
@@ -3504,7 +3504,7 @@ describe("full review, seventh pass", () => {
     const db = openDb(ix);
     const row = { ...db.prepare("SELECT file_path FROM package WHERE package_id='P'").get() };
     db.close();
-    assert.equal(fs.realpathSync(path.dirname(row.file_path)), fs.realpathSync(a));
+    assert.equal(fs.realpathSync.native(path.dirname(row.file_path)), fs.realpathSync.native(a));
   });
 });
 
@@ -3773,6 +3773,7 @@ describe("full review, fourteenth pass", () => {
   });
 
   test("--index-dir and export --out are used as the file system resolves them", (t) => {
+    if (process.platform === "win32") return t.skip("Windows resolves .. as text before following links");
     const real = path.join(tmp, "real");
     fs.mkdirSync(path.join(real, "inner"), { recursive: true });
     if (!link(path.join(real, "inner"), path.join(tmp, "lnk"))) return;
@@ -4074,7 +4075,7 @@ else ok([]);`);
     const renamed = path.join(ix, "packages", "pkg__P@1_0123456789.nupkg");
     fs.renameSync(path.join(ix, "packages", "P@1.nupkg"), renamed);
     assert.equal(run(ix, "extract").status, 0); // the same bytes under the new name: a cache hit
-    assert.equal(fs.realpathSync(q1(ix, "SELECT file_path FROM package WHERE package_id='P'").file_path), fs.realpathSync(renamed));
+    assert.equal(fs.realpathSync.native(q1(ix, "SELECT file_path FROM package WHERE package_id='P'").file_path), fs.realpathSync.native(renamed));
   });
 });
 
@@ -4169,5 +4170,41 @@ describe("full review, eighteenth pass", () => {
     const r = spawnSync(process.execPath, [SCRIPT, "--index-dir", ix, "analyze", "--uip", "no-such-uip-anywhere"], { cwd: bin, encoding: "utf8", timeout: 120 * 1000, env: { ...process.env, PATH: bin } });
     assert.equal(r.status, 1);
     assert.match(r.stderr, /no such file/);
+  });
+});
+
+describe("Windows and interruption follow-ups from the steward review", () => {
+  test("an extract killed mid-write leaves an index the next command recovers", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-hot-"));
+    write(path.join(tmp, "src", "A", "project.json"), JSON.stringify({ name: "A", main: "Main.xaml" }));
+    write(path.join(tmp, "src", "A", "Main.xaml"), `<Activity ${NS}><Sequence sap2010:WorkflowViewState.IdRef="S1"/></Activity>`);
+    const ix = path.join(tmp, "ix");
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
+    // a writer killed in the middle of a transaction: its rollback journal is left behind, "hot"
+    const killer = path.join(tmp, "kill.mjs");
+    fs.writeFileSync(killer, `import { DatabaseSync } from "node:sqlite";
+const db = new DatabaseSync(${JSON.stringify(path.join(ix, "index.db"))});
+db.exec("CREATE TABLE IF NOT EXISTS spill (x TEXT)");
+db.exec("BEGIN");
+const ins = db.prepare("INSERT INTO spill VALUES (?)");
+for (let i = 0; i < 4000; i++) ins.run("x".repeat(200));
+db.exec("COMMIT");
+db.exec("PRAGMA cache_size = 2"); // the change spills to the file, so the journal is synced: a real "hot" journal
+db.exec("BEGIN IMMEDIATE");
+db.exec("DELETE FROM package");
+db.exec("INSERT INTO meta VALUES ('half-written', 'x')");
+db.exec("UPDATE spill SET x = 'y'");
+process.kill(process.pid, "SIGKILL");`);
+    spawnSync(process.execPath, [killer], { timeout: 60 * 1000 });
+    assert.ok(fs.existsSync(path.join(ix, "index.db-journal")) && fs.statSync(path.join(ix, "index.db-journal")).size > 0, "a hot journal is left");
+    const st = run(ix, "status");
+    assert.equal(st.status, 0, st.stderr); // not "someone else's database"
+    // rolled back for good (a read-only open, which cannot, would leave the journal: on Windows it then fails outright)
+    assert.ok(!fs.existsSync(path.join(ix, "index.db-journal")) || fs.statSync(path.join(ix, "index.db-journal")).size === 0);
+    const db = openDb(ix);
+    assert.equal(db.prepare("SELECT count(*) n FROM package WHERE package_id='A'").get().n, 1); // the interrupted delete was rolled back
+    assert.equal(db.prepare("SELECT count(*) n FROM meta WHERE key='half-written'").get().n, 0);
+    db.close();
+    assert.equal(run(ix, "extract", "--source", path.join(tmp, "src")).status, 0);
   });
 });
