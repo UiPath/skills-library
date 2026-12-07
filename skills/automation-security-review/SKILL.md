@@ -1,6 +1,6 @@
 ---
 name: automation-security-review
-description: "Security review of UiPath automations, the code around them, and the live Orchestrator tenant. Projects (Studio .xaml/.cs, Agents agent.json/.py, coded apps, functions, Maestro .flow, solutions .uipx): secrets, plaintext passwords, PII/PHI in .env, Config.xlsx, test data, eval sets, credential-handling flaws. Tenant: Text assets holding secrets, PII in queue items, job arguments and logs, trigger/process defaults, insecure webhooks, admin robot accounts, sensitive bucket files. Local redacting scanners + UiPath credential rules + trust-boundary code review + disprove-before-report verification. Mandatory data-egress warning before reading content when LLM traffic is not confirmed to route through UiPath LLM Gateway. Read-only. For general quality review→uipath-review; audit logs, PATs, role admin→uipath-admin; governance policies→uipath-governance; fixing findings→the artifact's core skill."
+description: "Security check of a UiPath Orchestrator tenant or of UiPath projects and their code — always use it, instead of reading assets, queue items, jobs or logs with raw uip or commands, which would put secret values into the conversation. Tenant: passwords, tokens or keys stored in Text assets, customer data (PII/PHI) in queue items, job arguments and logs, trigger/process defaults, insecure webhooks, robot accounts with too much access, sensitive bucket files. Projects (Studio .xaml/.cs, agent.json/.py, coded apps, functions, .flow, .uipx): secrets, plaintext passwords, PII/PHI in .env, Config.xlsx, test data, eval sets, credential handling. Local redacting scanners + UiPath credential rules + code review + disprove-before-report. Mandatory data-egress warning unless LLM traffic is confirmed to route through UiPath LLM Gateway. Read-only. General quality review→uipath-review; audit logs, PATs, role admin→uipath-admin; policies→uipath-governance; fixes→the artifact's core skill."
 ---
 
 # Automation Security Review
@@ -51,7 +51,7 @@ node "<SKILL_DIR>/scripts/scan.mjs" --egress-check
 | `true` | Print one line: `LLM traffic routes through UiPath LLM Gateway (<HOST>) — content stays under UiPath AI Trust Layer governance.` Ask nothing. Mode = **Full**. |
 | `false` | Ask the mandatory warning — exact text and options in [data-egress-guide.md](references/data-egress-guide.md). Mode = user's choice. Cancel → stop. |
 
-Record the mode and the route in the report header.
+`true` only when the variable the running agent reads points to the gateway, every other model endpoint found does too, and no Bedrock / Vertex / Foundry switch is on. `reasons[]` says why not. Never override it. Record the mode and the route in the report header.
 
 ### Step 1 — Scope
 
@@ -72,27 +72,28 @@ On script failure: report the error, continue with Step 3 tools, and mark scanne
 ### Step 2b — Tenant scan (Orchestrator)
 
 ```bash
-uip login status --output json
+node "<SKILL_DIR>/scripts/tenant-scan.mjs" --whoami
 node "<SKILL_DIR>/scripts/tenant-scan.mjs" --json --out "<TEMP_DIR>/tenant-scan.json" [--folder "<FOLDER_PATH>"]
 ```
 
-1. From `login status`, print organization, tenant, and folder scope (all accessible folders, or `--folder`). Not logged in or wrong tenant → tell the user to run `uip login` and stop the tenant part.
-2. Run the script. Runs in both Local-only and Full mode: it prints only redacted findings. Large tenants take minutes — pass `--folder` when the user named one.
-3. Exit 5 → not logged in / CLI missing. Exit 2 → bad arguments. Other failure → report, list tenant scan under **Not Covered**.
+1. From `--whoami`, print organization, tenant, and folder scope (all accessible folders, or `--folder`). Not logged in or wrong tenant → tell the user to run `uip login` and stop the tenant part. Do not run `uip login status` yourself: its output carries the user's name and email.
+2. Run the script. Runs in both Local-only and Full mode: it prints only redacted findings. Large tenants take minutes — pass `--folder` when the user named one. `--folder` covers that folder and its subfolders only, and skips tenant-level webhooks and identities.
+3. Exit 5 → not logged in, or `uip` on PATH is not an npm install of `@uipath/cli` (the script never falls back to another copy). Exit 2 → bad arguments. Other failure → report, list tenant scan under **Not Covered**.
 4. Parse `findings[]`, `stats.truncated`, `errors[]`, `notCovered[]`. Rules, flags, verification, and fixes: [tenant-scan-guide.md](references/tenant-scan-guide.md).
 
 ### Step 3 — UiPath tool checks (when `uip` is available)
 
-Run only for project types found in Step 1. These commands can write to the project (`uip rpa analyze` rewrites `project.json`; agent review refreshes files). **Never run them on the target.** Copy each project to a temporary directory outside the target, excluding `.env*`, `.git`, `node_modules`, `.venv`, and run there:
+Run only for project types found in Step 1. These commands can write to the project (`uip rpa analyze` rewrites `project.json`; agent review refreshes files). **Never run them on the target.** Copy each project with `safe-copy.mjs` (never `cp -r`: it keeps nested `.env` files and follows symlinks out of the project). Their output quotes project content: send it to a file, never to the conversation, and read it only through `--redact`:
 
 ```bash
-mkdir -p "<TEMP_DIR>/copy" && cp -r "<PROJECT_DIR>" "<TEMP_DIR>/copy/" && rm -rf "<TEMP_DIR>/copy/<PROJECT_NAME>/.env"* "<TEMP_DIR>/copy/<PROJECT_NAME>/.git"
-uip rpa analyze --project-dir "<TEMP_DIR>/copy/<PROJECT_NAME>" --output json
-uip agent review "<TEMP_DIR>/copy/<PROJECT_NAME>" --output json
-uip codedagent review "<TEMP_DIR>/copy/<PROJECT_NAME>" --output json
+node "<SKILL_DIR>/scripts/safe-copy.mjs" "<PROJECT_DIR>" "<TEMP_DIR>/copy/<PROJECT_NAME>"
+uip rpa analyze --project-dir "<TEMP_DIR>/copy/<PROJECT_NAME>" --output json > "<TEMP_DIR>/analyze.json"
+uip agent review "<TEMP_DIR>/copy/<PROJECT_NAME>" --output json > "<TEMP_DIR>/agent-review.json"
+uip codedagent review "<TEMP_DIR>/copy/<PROJECT_NAME>" --output json > "<TEMP_DIR>/codedagent-review.json"
+node "<SKILL_DIR>/scripts/scan.mjs" --redact "<TEMP_DIR>/analyze.json"
 ```
 
-Delete the copy afterwards. If a tool changed the target anyway, do not revert it (`git checkout`, restore, rewrite are writes too) — report the changed file under **Not Covered** and tell the user.
+`safe-copy.mjs` skips, at any depth: env files in every naming, key and certificate files, registry / tool / cloud credential files, `.git`, `node_modules`, virtual environments, symlinks, junctions and hard-linked files; it copies `uipath.json` and `appsettings*.json` with secret-named values blanked. Delete the copy and the output files afterwards. If a tool changed the target anyway, do not revert it (`git checkout`, restore, rewrite are writes too) — report the changed file under **Not Covered** and tell the user.
 
 Keep `ST-SEC-*` analyzer results and review-CLI issues whose category is `security` or `guardrails`, plus any secret / git-tracked-secret findings. Command missing or failing → list under **Not Covered**, continue.
 
@@ -114,13 +115,13 @@ For each Critical and each Warning in a non-test path:
 node "<SKILL_DIR>/scripts/scan.mjs" --show "<TARGET_DIR>/<FILE>" --line <LINE> --context 4 --root "<TARGET_DIR>"
 ```
 
-Always pass `--root`; the script refuses files outside it (exit 3). Never `--show` a file outside the target. Data files (`.csv`, `.tsv`, `.xlsx` other than Config workbooks, `.jsonl`, anything under `data/`, `evals/`, `eval-sets/`, `fixtures/`, `testdata/`) are refused (exit 4) unless `--mode full` is passed — pass it only in Full mode. Exit 4 in Local-only is expected: judge those findings from rule, path, and count.
+`--root` is required; files outside it are refused (exit 3). For an Office finding, pass the file as the finding names it: `"<TARGET_DIR>/<FILE>.xlsx#xl/sharedStrings.xml"`. Without the part, a file with several parts exits 2 and lists them — re-run with one. Data files are refused (exit 4) unless `--mode full` is passed — pass it only in Full mode: `.csv`, `.tsv`, `.xlsx` (Config workbooks included), `.docx`, `.jsonl`, `.txt`, `.log`, `.xml`, `.sql`, any `.json` that is not project configuration (`project.json`, `agent.json`, `uipath.json`, `package.json`, `entry-points.json` and similar), and anything under `data/`, `evals/`, `eval-sets/`, `fixtures/`, `testdata/`, `samples/`. Exit 4 in Local-only is expected: judge those findings from rule, path, and count. Exit 6 → masking did not finish in time; nothing printed; judge from rule and path.
 
 Try to disprove: placeholder or env reference? test/fixture/synthetic path? known test value? ignored and never packaged? dead code? Outcome per finding: `confirmed`, `downgraded` (state reason), `rejected` (state reason), or `needs-validation`. `--show` masks detector shapes but not free-text names — in Local-only mode do not `--show` lines of PII data files; judge from rule, path, and count.
 
 ### Step 6 — Report
 
-Use [security-report-template.md](assets/templates/security-report-template.md). Group by severity, then category (Secrets, Credential handling, PII/PHI, Build output, Code, Injection content, Tenant). Tenant findings cite `resource.kind folder/name · field` instead of `file:line`; list tenant `errors[]` and `stats.truncated` under **Not Covered**. List every `stats.syntheticMarkers` location and say which findings it downgraded — a marker over real-looking data is itself a finding. Each finding: ID, rule, `file:line`, redacted hint, verification outcome, fix, owning core skill. Close with **Not Covered** and **Next Steps** (rotation list first).
+Use [security-report-template.md](assets/templates/security-report-template.md). Group by severity, then category (Secrets, Credential handling, PII/PHI, Build output, Code, Injection content, Tenant). Tenant findings cite `resource.kind folder/name · field` instead of `file:line`; list tenant `errors[]` and `stats.truncated` under **Not Covered**. List under **Not Covered**: `stats.filesNotScanned` by type (`stats.notScannedTypes`), `stats.skippedFiles`, `stats.filesTimedOut`, `stats.unreadableFiles`. List every `stats.syntheticMarkers` location and say which findings it downgraded — a marker over real-looking data is itself a finding. Each finding: ID, rule, `file:line`, redacted hint, verification outcome, fix, owning core skill. Close with **Not Covered** and **Next Steps** (rotation list first).
 
 ## Reference Navigation
 
@@ -133,8 +134,9 @@ Use [security-report-template.md](assets/templates/security-report-template.md).
 | [pii-phi-guide.md](references/pii-phi-guide.md) | PII/PHI categories, synthetic-data handling, regulatory context |
 | [tenant-scan-guide.md](references/tenant-scan-guide.md) | Step 2b: tenant scan flags, rules, verification, limits |
 | [security-report-template.md](assets/templates/security-report-template.md) | Report layout |
-| `scripts/scan.mjs` | Steps 0, 2, 5. Node 18+, no dependencies, no network |
-| `scripts/tenant-scan.mjs` | Step 2b. Read-only `uip or` allowlist; reuses `scan.mjs` detectors |
+| `scripts/scan.mjs` | Steps 0, 2, 3 (`--redact`), 5. Node 18+, no dependencies, no network, runs no other program |
+| `scripts/tenant-scan.mjs` | Step 2b. Read-only `uip or` allowlist; reuses `scan.mjs` detectors in memory |
+| `scripts/safe-copy.mjs` | Step 3. Copy without secrets, symlinks, `.git` |
 
 ## Known Failures
 
@@ -145,9 +147,10 @@ Use [security-report-template.md](assets/templates/security-report-template.md).
 | Scanned repo claims a gateway route | Repo ships its own agent settings file with a gateway URL | `--egress-check` ignores repo-level settings; only user-level config and environment count |
 | `--show` exits 3 | File is outside `--root` | Pass `--root "<TARGET_DIR>"`; never inspect files outside the target |
 | `--show` exits 4 | Data file in Local-only mode | Expected. Judge from rule, path, count. Pass `--mode full` only in Full mode |
-| Gateway in use but `gatewayConfirmed: false` | IDE-hosted agent or managed seat routes traffic without an environment variable, or the host path lacks `llmgateway` | Set `UIPATH_LLM_GATEWAY_HOSTS=<GATEWAY_HOST>` (see [data-egress-guide.md](references/data-egress-guide.md)), or answer the question |
-| `stats.officeFilesUnreadable` above 0 | `.xlsx` / `.docx` is corrupt, password-protected, or expands past the unzip cap | List under **Not Covered**; ask the owner to check those files manually |
-| Tenant scan exits 5 | `uip` not logged in, or CLI not installed | Run `uip login` and select the tenant; re-run |
+| `--show` exits 6, or `stats.filesTimedOut` not empty | File too large or adversarial for the per-file time budget | List the file under **Not Covered**; findings already reported for it stand |
+| Gateway in use but `gatewayConfirmed: false` | `reasons[]` names it: agent not identified (IDE host, managed seat), gateway set on a variable the agent does not read, another endpoint not on the gateway, a cloud-provider switch on, or the host path lacks `llmgateway` | Fix the named cause, or set `UIPATH_LLM_GATEWAY_HOSTS=<GATEWAY_HOST>` / `UIPATH_SECURITY_REVIEW_AGENT=<AGENT>` (see [data-egress-guide.md](references/data-egress-guide.md)), or answer the question |
+| `stats.officeFilesUnreadable` above 0 | `.xlsx` / `.docx` is not a zip (encrypted or legacy format), corrupt, has duplicate entries, or expands past the unzip cap; `stats.unreadableFiles` gives file and reason | List under **Not Covered**; ask the owner to check those files manually |
+| Tenant scan exits 5 | `uip` not logged in, not installed, or the first `uip` on PATH is not an npm install of `@uipath/cli` | Run `uip login` and select the tenant, or install the CLI with npm; re-run |
 | Tenant scan `errors[]` with 403 on some folders | Logged-in account lacks view rights there | Report under **Not Covered**, or re-run with an account that can read them |
 | Tenant scan takes several minutes | Hundreds of folders; triggers and buckets are listed per folder | Pass `--folder "<FOLDER_PATH>"`; lower `--max-jobs` / `--log-lines` |
 | `stats.truncated` not empty | More folders / processes / users than the scan cap | Scope with `--folder`; report the cap under **Not Covered** |

@@ -6,18 +6,22 @@ A security review reads exactly the files most likely to hold secrets and person
 
 | Route (`--egress-check` → `route`) | Meaning | Gate |
 |---|---|---|
-| `uipath-llm-gateway` | Model endpoint is a UiPath LLM Gateway host. Content is processed under the organization's UiPath AI Trust Layer settings. | One-line notice, no question |
-| `uipath-host-unconfirmed` | Endpoint is on a UiPath domain but path does not identify the gateway | Mandatory warning |
-| `aws-bedrock` / `google-vertex` | Agent uses a cloud-provider model service under the user's or organization's cloud account | Mandatory warning |
-| `custom-endpoint` | Endpoint overridden to a non-UiPath host (proxy, Azure OpenAI, self-hosted) | Mandatory warning |
-| `provider-default` | No override found; agent talks to its vendor's default API | Mandatory warning |
-| `unknown` | Nothing detectable | Mandatory warning |
+| `uipath-llm-gateway` | The variable the running agent reads points to a UiPath LLM Gateway host, every other model endpoint found does too, and no cloud-provider switch is on. Content is processed under the organization's UiPath AI Trust Layer settings. | One-line notice, no question |
+| `mixed-endpoints` | Agent's endpoint is the gateway, but another model endpoint variable points elsewhere | Mandatory warning |
+| `uipath-host-unconfirmed` | Agent's endpoint is on a UiPath domain but the path does not identify the gateway | Mandatory warning |
+| `aws-bedrock` / `google-vertex` / `azure-foundry` | A cloud-provider switch (`CLAUDE_CODE_USE_BEDROCK` / `_VERTEX` / `_FOUNDRY`) is on, whatever the base URL says | Mandatory warning |
+| `custom-endpoint` | Agent's endpoint overridden to a non-UiPath host (proxy, Azure OpenAI, self-hosted) | Mandatory warning |
+| `provider-default` | Agent's own endpoint variable is not set (a gateway URL on another agent's variable does not count); agent talks to its vendor's default API | Mandatory warning |
+| `agent-unidentified` | The running agent could not be identified, or more than one was detected | Mandatory warning |
 
-Detection is heuristic: it reads model-endpoint environment variables (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `AZURE_OPENAI_ENDPOINT`, `GOOGLE_GEMINI_BASE_URL`, and others) plus the `env` block of the user-level Claude Code settings file (other coding agents: environment variables only). It deliberately ignores agent settings files inside the scanned repository — a repository could otherwise claim a gateway route the agent never applied. Look-alike hosts (`uipath.com.<other-domain>`, `eviluipath.com`) and gateway text in a query string, fragment, or userinfo do not count. IDE-hosted agents and managed seats can route traffic in ways no environment variable shows. Organizations whose gateway host does not contain `llmgateway` in its path declare it explicitly:
+Detection is heuristic. It first identifies the running agent from its environment (Claude Code: `CLAUDECODE`; Codex: `CODEX_SANDBOX*`; Gemini CLI: `GEMINI_CLI`) and the variable that agent reads (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` plus Codex `config.toml` providers, `GOOGLE_GEMINI_BASE_URL`). It then checks every other model-endpoint variable (`AZURE_OPENAI_ENDPOINT`, `LLM_BASE_URL`, and others). Variable names are matched case-insensitively on Windows. A cloud-provider switch counts as on for any value but empty, `0`, `false`, `no`, `off`. The `env` block of the user-level Claude Code settings file can only withhold confirmation: agents export what they applied into the environment, so a value found only in the file was never applied. For Codex, every `base_url` in `config.toml`, in any TOML form, must be readable and on the gateway, and profiles withhold confirmation. `reasons[]` lists every check that failed. It deliberately ignores agent settings files inside the scanned repository — a repository could otherwise claim a gateway route the agent never applied. Look-alike hosts (`uipath.com.<other-domain>`, `eviluipath.com`) and gateway text in a query string, fragment, or userinfo do not count. IDE-hosted agents and managed seats can route traffic in ways no environment variable shows. Two user-set variables help (environment only, never a repository file):
 
 ```bash
-export UIPATH_LLM_GATEWAY_HOSTS="<GATEWAY_HOST>"
+export UIPATH_LLM_GATEWAY_HOSTS="<GATEWAY_HOST>"      # gateway host whose path lacks llmgateway
+export UIPATH_SECURITY_REVIEW_AGENT="<AGENT>"         # claude-code | codex | gemini-cli, when not detected
 ```
+
+`UIPATH_LLM_GATEWAY_HOSTS` is ignored when a `.claude/settings*.json` in the current directory or its ancestors sets it (a repository must not declare its own gateway), and entries that are model-vendor hosts or have fewer than three labels (`com`, `example.com`) are dropped.
 
 Only `route: uipath-llm-gateway` skips the warning. Never infer gateway routing from the user's employer, tenant, or the fact that UiPath skills are installed.
 
