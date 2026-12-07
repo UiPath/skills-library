@@ -38,7 +38,8 @@ import { homedir, userInfo } from 'node:os';
 
 const USAGE = 'usage: node scan.mjs <dir> [--json] [--out <file>]\n' +
   '       node scan.mjs --show <file>[#<part>] --line <n> --root <dir> [--context <n>] [--mode local|full]\n' +
-  '       node scan.mjs --redact <file> [--mode local|full]\n' +
+  '       <uip ... --output json> | node scan.mjs --redact - [--mode local|full]\n' +
+  '       node scan.mjs --redact <file> --mode full\n' +
   '       node scan.mjs --stdin --json\n' +
   '       node scan.mjs --egress-check\n';
 function usage(msg) { process.stderr.write((msg ? msg + '\n' : '') + USAGE); process.exit(2); }
@@ -1427,16 +1428,29 @@ if (opt['--redact']) {
   const f = opt['--redact'];
   const mode = opt['--mode'] || 'local';
   if (!['local', 'full'].includes(mode)) usage('--mode must be local or full');
-  let st, lst;
-  try { lst = lstatSync(f); st = statSync(f); } catch { usage('--redact file does not exist'); }
-  if (!st.isFile()) usage('--redact needs a file');
-  // Same link guards as --show: a link can make another file look like a tool output.
-  if (lst.isSymbolicLink() || st.nlink > 1) { process.stderr.write('refused: --redact file is a link\n'); process.exit(3); }
-  if (st.size > MAX_BYTES) { process.stderr.write('refused: file over the size cap\n'); process.exit(2); }
-  let raw = readFileSync(f, 'utf8').replace(/^\uFEFF/, '');
-  // --redact exists for `uip ... --output json` output (Step 3). In Local-only mode it accepts only
-  // that shape (a JSON object with the CLI's Result envelope), so it cannot become a way around the
-  // --show data-file refusal (a CSV, eval set or log passed to --redact is refused the same way).
+  // --redact exists for `uip ... --output json` output (Step 3). In Local-only mode it reads only a
+  // pipe from that command (`--redact -`), never a path: a file on disk (a repository file shaped like
+  // the CLI envelope, a CSV, an eval set) cannot be passed through it around the --show refusal.
+  let raw;
+  if (f === '-') {
+    const buf = readFileSync(0);
+    if (buf.length > MAX_BYTES) { process.stderr.write('refused: input over the size cap\n'); process.exit(2); }
+    raw = buf.toString('utf8');
+  } else {
+    if (mode !== 'full') {
+      process.stderr.write('refused: in local mode --redact reads only piped `uip ... --output json` output (`--redact -`); a file path requires --mode full (user chose Full review or gateway confirmed)\n');
+      process.exit(4);
+    }
+    let st, lst;
+    try { lst = lstatSync(f); st = statSync(f); } catch { usage('--redact file does not exist'); }
+    if (!st.isFile()) usage('--redact needs a file');
+    // Same link guards as --show: a link can make another file look like a tool output.
+    if (lst.isSymbolicLink() || st.nlink > 1) { process.stderr.write('refused: --redact file is a link\n'); process.exit(3); }
+    if (st.size > MAX_BYTES) { process.stderr.write('refused: file over the size cap\n'); process.exit(2); }
+    raw = readFileSync(f, 'utf8');
+  }
+  raw = raw.replace(/^\uFEFF/, '');
+  // Local-only also checks the shape: a JSON object with the CLI's Result envelope.
   if (mode !== 'full') {
     let envelope = false;
     try { const j = JSON.parse(raw); envelope = !!j && typeof j === 'object' && !Array.isArray(j) && typeof j.Result === 'string'; } catch { /* not JSON */ }

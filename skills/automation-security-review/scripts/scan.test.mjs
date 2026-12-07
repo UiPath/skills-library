@@ -32,7 +32,7 @@ const isolatedEnv = (extra = {}) => {
   for (const k of Object.keys(env)) if (env[k] === undefined) delete env[k];
   return env;
 };
-const run = (args, opts = {}) => spawnSync(process.execPath, ["--import", PRELOAD_URL, SCRIPT, ...args], { encoding: "utf8", env: isolatedEnv(opts.env), cwd: opts.cwd || tmp, timeout: opts.timeout || 60000, maxBuffer: 256 * 1024 * 1024 });
+const run = (args, opts = {}) => spawnSync(process.execPath, ["--import", PRELOAD_URL, SCRIPT, ...args], { encoding: "utf8", input: opts.input, env: isolatedEnv(opts.env), cwd: opts.cwd || tmp, timeout: opts.timeout || 60000, maxBuffer: 256 * 1024 * 1024 });
 const project = (files) => {
   const dir = join(tmp, `p${n++}`);
   for (const [rel, content] of Object.entries(files)) {
@@ -910,22 +910,30 @@ test("--stdin scans in-memory content (tenant-scan path) and skips oversize entr
 
 test("review 13: --redact masks tool output (analyzer JSON)", () => {
   const v = [secret(), `${rnd(6).toLowerCase()}@corp-${rnd(4).toLowerCase()}.example.net`, ssn()];
-  const dir = project({ "out.json": JSON.stringify({ Result: "Success", Code: "AnalyzerResult", Data: [{ Message: `Hardcoded password = "${v[0]}"`, UserEmail: v[1] }, { Message: `SSN ${v[2]} found` }] }) });
-  const r = run(["--redact", join(dir, "out.json")]);
+  const out = JSON.stringify({ Result: "Success", Code: "AnalyzerResult", Data: [{ Message: `Hardcoded password = "${v[0]}"`, UserEmail: v[1] }, { Message: `SSN ${v[2]} found` }] });
+  const r = run(["--redact", "-"], { input: out });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /untrusted/);
   assertNoLeak(r.stdout, v, "--redact");
 });
 
-test("security review: --redact in Local-only mode reads only uip --output json output; links are refused in every mode", () => {
+test("security review: --redact in Local-only mode reads only a pipe of uip --output json output; links are refused in full mode", () => {
   const s = ssn();
-  const dir = project({ "claims.csv": `name,ssn\nJane Roe,${s}\n`, "eval.json": JSON.stringify([{ input: `SSN ${s}` }]), "notes.txt": `Jane Roe ${s}\n`, "envelope.json": JSON.stringify({ Result: "Success", Data: { note: `SSN ${s}` } }) });
-  for (const f of ["claims.csv", "eval.json", "notes.txt"]) {
+  const files = { "claims.csv": `name,ssn\nJane Roe,${s}\n`, "eval.json": JSON.stringify([{ input: `SSN ${s}` }]), "notes.txt": `Jane Roe ${s}\n`, "envelope.json": JSON.stringify({ Result: "Success", Data: { note: `SSN ${s}` } }) };
+  const dir = project(files);
+  // No file path in Local-only mode, not even one shaped like the CLI envelope (a repository can plant that).
+  for (const f of Object.keys(files)) {
     const r = run(["--redact", join(dir, f)]);
     assert.equal(r.status, 4, `${f}: ${r.stderr}`);
     assert.equal(r.stdout, "", f);
   }
-  const ok = run(["--redact", join(dir, "envelope.json")]);
+  // Piped input must still be the envelope.
+  for (const f of ["claims.csv", "eval.json", "notes.txt"]) {
+    const r = run(["--redact", "-"], { input: files[f] });
+    assert.equal(r.status, 4, `piped ${f}: ${r.stderr}`);
+    assert.equal(r.stdout, "", f);
+  }
+  const ok = run(["--redact", "-"], { input: files["envelope.json"] });
   assert.equal(ok.status, 0, ok.stderr);
   assertNoLeak(ok.stdout, [s], "--redact envelope");
   const full = run(["--redact", join(dir, "claims.csv"), "--mode", "full"]);

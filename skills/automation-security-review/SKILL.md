@@ -83,17 +83,17 @@ node "<SKILL_DIR>/scripts/tenant-scan.mjs" --json --out "<TEMP_DIR>/tenant-scan.
 
 ### Step 3 — UiPath tool checks (when `uip` is available)
 
-Run only for project types found in Step 1. These commands can write to the project (`uip rpa analyze` rewrites `project.json`; agent review refreshes files). **Never run them on the target.** Copy each project with `safe-copy.mjs` (never `cp -r`: it keeps nested `.env` files and follows symlinks out of the project). Their output quotes project content: send it to a file, never to the conversation, and read it only through `--redact`:
+Run only for project types found in Step 1. These commands can write to the project (`uip rpa analyze` rewrites `project.json`; agent review refreshes files). **Never run them on the target.** Copy each project with `safe-copy.mjs` (never `cp -r`: it keeps nested `.env` files and follows symlinks out of the project). Their output quotes project content: never send it to the conversation. Pipe it straight into `--redact -`:
 
 ```bash
 node "<SKILL_DIR>/scripts/safe-copy.mjs" "<PROJECT_DIR>" "<TEMP_DIR>/copy/<PROJECT_NAME>"
-uip rpa analyze --project-dir "<TEMP_DIR>/copy/<PROJECT_NAME>" --output json > "<TEMP_DIR>/analyze.json"
-uip agent review "<TEMP_DIR>/copy/<PROJECT_NAME>" --output json > "<TEMP_DIR>/agent-review.json"
-uip codedagent review "<TEMP_DIR>/copy/<PROJECT_NAME>" --output json > "<TEMP_DIR>/codedagent-review.json"
-node "<SKILL_DIR>/scripts/scan.mjs" --redact "<TEMP_DIR>/analyze.json"   # Local-only: accepts only `uip ... --output json` output (exit 4 otherwise)
+uip rpa analyze --project-dir "<TEMP_DIR>/copy/<PROJECT_NAME>" --output json | node "<SKILL_DIR>/scripts/scan.mjs" --redact -
+uip agent review "<TEMP_DIR>/copy/<PROJECT_NAME>" --output json | node "<SKILL_DIR>/scripts/scan.mjs" --redact -
+uip codedagent review "<TEMP_DIR>/copy/<PROJECT_NAME>" --output json | node "<SKILL_DIR>/scripts/scan.mjs" --redact -
+# Local-only: --redact reads only this pipe and only the uip JSON envelope (exit 4 for a file path or other input)
 ```
 
-`safe-copy.mjs` skips, at any depth: env files in every naming, key and certificate files, registry / tool / cloud credential files, `.git`, `node_modules`, virtual environments, symlinks, junctions and hard-linked files; it copies `uipath.json` and `appsettings*.json` with secret-named values blanked. Delete the copy and the output files afterwards. If a tool changed the target anyway, do not revert it (`git checkout`, restore, rewrite are writes too) — report the changed file under **Not Covered** and tell the user.
+`safe-copy.mjs` skips, at any depth: env files in every naming, key and certificate files, registry / tool / cloud credential files, `.git`, `node_modules`, virtual environments, symlinks, junctions and hard-linked files; it copies `uipath.json` and `appsettings*.json` with secret-named values blanked. Delete the copy afterwards. If a tool changed the target anyway, do not revert it (`git checkout`, restore, rewrite are writes too) — report the changed file under **Not Covered** and tell the user.
 
 Keep `ST-SEC-*` analyzer results and review-CLI issues whose category is `security` or `guardrails`, plus any secret / git-tracked-secret findings. Command missing or failing → list under **Not Covered**, continue.
 
