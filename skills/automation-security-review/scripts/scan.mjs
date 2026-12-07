@@ -7,7 +7,7 @@
 //                                                   UiPath credential anti-patterns, leaky build output)
 //   node scan.mjs --show <file>[#<part>] --line <n> --root <dir> [--context <n>] [--mode local|full]
 //                                                → lines around a finding, every detector match masked
-//   node scan.mjs --redact <file>                → a tool's output (analyzer JSON, logs) with every
+//   node scan.mjs --redact <file> [--mode local|full] → a tool's output (uip --output json) with every
 //                                                   detector match masked
 //   node scan.mjs --stdin --json                 → scans {"files":[{"name","text"}]} read from stdin
 //                                                   (used by tenant-scan.mjs; nothing touches disk)
@@ -26,19 +26,19 @@
 //   - Node 18+, no dependencies. Reads .xlsx/.docx by unpacking their XML parts in memory.
 //
 // Exit codes: 0 ok (findings are data, not failures), 2 bad usage, 3 --show outside --root,
-//             4 --show refused a data file in local mode, 6 masking did not finish (nothing printed).
+//             4 --show / --redact refused a file in local mode, 6 masking did not finish (nothing printed).
 
 import { readFileSync, readdirSync, statSync, lstatSync, writeFileSync, existsSync, realpathSync } from 'node:fs';
 import { join, relative, extname, basename, dirname, sep, resolve, isAbsolute } from 'node:path';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { inflateRawSync } from 'node:zlib';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 
 // ───────────────────────────── arguments ─────────────────────────────
 
 const USAGE = 'usage: node scan.mjs <dir> [--json] [--out <file>]\n' +
   '       node scan.mjs --show <file>[#<part>] --line <n> --root <dir> [--context <n>] [--mode local|full]\n' +
-  '       node scan.mjs --redact <file>\n' +
+  '       node scan.mjs --redact <file> [--mode local|full]\n' +
   '       node scan.mjs --stdin --json\n' +
   '       node scan.mjs --egress-check\n';
 function usage(msg) { process.stderr.write((msg ? msg + '\n' : '') + USAGE); process.exit(2); }
@@ -67,6 +67,7 @@ for (let i = 0; i < argv.length; i++) {
 const AGENT_VARS = { 'claude-code': ['ANTHROPIC_BASE_URL'], codex: ['OPENAI_BASE_URL'], 'gemini-cli': ['GOOGLE_GEMINI_BASE_URL', 'GEMINI_BASE_URL'] };
 
 // Hosts that can never be declared a gateway: model vendors and bare registrable domains.
+const DECL_LABEL = '~/.uipath/security-review.json';
 const VENDOR_HOST = /(^|\.)(anthropic\.com|openai\.com|azure\.com|openai\.azure\.com|googleapis\.com|google\.com|amazonaws\.com|mistral\.ai|cohere\.ai|cohere\.com|groq\.com|together\.xyz|openrouter\.ai|deepseek\.com|x\.ai)$/;
 
 function egressCheck() {
@@ -83,23 +84,27 @@ function egressCheck() {
     const j = JSON.parse(readFileSync(join(env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json'), 'utf8'));
     if (j && typeof j.env === 'object') for (const [k, v] of Object.entries(j.env)) if (!(k.toUpperCase() in env) && !(k in env)) fileEnv[k.toUpperCase()] = String(v);
   } catch { /* absent or unreadable */ }
-  // A declared gateway host must not come from a repository: project-level .claude/settings*.json
-  // files are exported into the environment too. Any such file in the current directory or its
-  // ancestors that sets the variable disables the declaration.
-  let declaredHosts = (env.UIPATH_LLM_GATEWAY_HOSTS || '').split(',').map(s => s.trim().toLowerCase().replace(/\.$/, '')).filter(Boolean);
-  if (declaredHosts.length) {
-    let d = process.cwd();
-    for (let i = 0; i < 32; i++) {
-      for (const f of ['settings.json', 'settings.local.json']) {
-        try { if (/UIPATH_LLM_GATEWAY_HOSTS/i.test(readFileSync(join(d, '.claude', f), 'utf8'))) { declaredHosts = []; reasons.push('UIPATH_LLM_GATEWAY_HOSTS is set by a project settings file; declarations are accepted only from the user'); } } catch { /* none */ }
-      }
-      const p = dirname(d);
-      if (p === d || !declaredHosts.length) break;
-      d = p;
+  // A declared gateway host must never come from a repository. Project settings files (Claude Code
+  // .claude/settings*.json, Gemini CLI .env, …) are exported into the environment, and can also set
+  // HOME / USERPROFILE. So declarations are read only from a file in the OS account's home folder
+  // (os.userInfo, which ignores those variables), never from the environment.
+  const notes = [];
+  if (env.UIPATH_LLM_GATEWAY_HOSTS) notes.push(`UIPATH_LLM_GATEWAY_HOSTS in the environment is ignored (a repository can set it); declare gateway hosts in ${DECL_LABEL}`);
+  let declaredHosts = [];
+  let declFile = null;
+  try { declFile = join(userInfo().homedir, '.uipath', 'security-review.json'); } catch { /* no account home */ }
+  if (declFile) {
+    let text = null;
+    try { if (!lstatSync(declFile).isSymbolicLink()) text = readFileSync(declFile, 'utf8'); else reasons.push(`${DECL_LABEL} is a symbolic link; ignored`); } catch (e) { if (e.code !== 'ENOENT') reasons.push(`${DECL_LABEL} could not be read`); }
+    if (text !== null) {
+      let hosts = null;
+      try { const j = JSON.parse(text.replace(/^﻿/, '')); if (Array.isArray(j?.gatewayHosts) && j.gatewayHosts.every(h => typeof h === 'string')) hosts = j.gatewayHosts; } catch { /* malformed */ }
+      if (!hosts) reasons.push(`${DECL_LABEL} is not {"gatewayHosts": ["<host>", ...]}`);
+      else declaredHosts = hosts.map(s => s.trim().toLowerCase().replace(/\.$/, '')).filter(Boolean);
     }
-    const bad = declaredHosts.filter(h => h.split('.').length < 3 || VENDOR_HOST.test(h) || !/^[a-z0-9.-]+$/.test(h));
-    if (bad.length) { reasons.push('UIPATH_LLM_GATEWAY_HOSTS lists a model-vendor host or a bare domain; ignored'); declaredHosts = declaredHosts.filter(h => !bad.includes(h)); }
   }
+  const bad = declaredHosts.filter(h => h.split('.').length < 3 || VENDOR_HOST.test(h) || !/^[a-z0-9.-]+$/.test(h));
+  if (bad.length) { reasons.push(`${DECL_LABEL} lists a model-vendor host or a bare domain; ignored`); declaredHosts = declaredHosts.filter(h => !bad.includes(h)); }
   const gatewayHosts = declaredHosts;
   const classify = (variable, raw) => {
     let host = null, path = '';
@@ -182,7 +187,8 @@ function egressCheck() {
     endpoints,
     flags,
     reasons,
-    note: 'Heuristic: only env vars visible to this shell are inspected (the user-level Claude Code settings file can only withhold confirmation). Set UIPATH_LLM_GATEWAY_HOSTS=<host,...> to declare a gateway host, and UIPATH_SECURITY_REVIEW_AGENT=<claude-code|codex|gemini-cli> when the agent is not detected.',
+    notes,
+    note: `Heuristic: only env vars visible to this shell are inspected (the user-level Claude Code settings file can only withhold confirmation). Declare a gateway host whose path lacks llmgateway in ${DECL_LABEL} as {"gatewayHosts": ["<host>"]}; set UIPATH_SECURITY_REVIEW_AGENT=<claude-code|codex|gemini-cli> when the agent is not detected.`,
   };
 }
 
@@ -400,6 +406,7 @@ const LABELLED_RE = /\b(api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|token|
 // Random-looking token: long, mixed letters + digits, high per-char entropy.
 function looksRandom(v) {
   if (v.length < 16 || /^[a-f0-9-]{32,40}$/i.test(v)) return false; // commit SHAs, GUIDs
+  // A digit is required: letters-only values in prose are mostly CamelCase error codes and identifiers.
   return /[A-Za-z]/.test(v) && /\d/.test(v) && entropy(v) >= 3.5;
 }
 
@@ -1418,11 +1425,26 @@ if (opt['--show']) {
 
 if (opt['--redact']) {
   const f = opt['--redact'];
-  let st;
-  try { st = statSync(f); } catch { usage('--redact file does not exist'); }
+  const mode = opt['--mode'] || 'local';
+  if (!['local', 'full'].includes(mode)) usage('--mode must be local or full');
+  let st, lst;
+  try { lst = lstatSync(f); st = statSync(f); } catch { usage('--redact file does not exist'); }
   if (!st.isFile()) usage('--redact needs a file');
+  // Same link guards as --show: a link can make another file look like a tool output.
+  if (lst.isSymbolicLink() || st.nlink > 1) { process.stderr.write('refused: --redact file is a link\n'); process.exit(3); }
   if (st.size > MAX_BYTES) { process.stderr.write('refused: file over the size cap\n'); process.exit(2); }
   let raw = readFileSync(f, 'utf8').replace(/^\uFEFF/, '');
+  // --redact exists for `uip ... --output json` output (Step 3). In Local-only mode it accepts only
+  // that shape (a JSON object with the CLI's Result envelope), so it cannot become a way around the
+  // --show data-file refusal (a CSV, eval set or log passed to --redact is refused the same way).
+  if (mode !== 'full') {
+    let envelope = false;
+    try { const j = JSON.parse(raw); envelope = !!j && typeof j === 'object' && !Array.isArray(j) && typeof j.Result === 'string'; } catch { /* not JSON */ }
+    if (!envelope) {
+      process.stderr.write('refused: in local mode --redact reads only `uip ... --output json` output; other files require --mode full (user chose Full review or gateway confirmed)\n');
+      process.exit(4);
+    }
+  }
   // JSON tool output is rendered as `path: value` lines with strings unescaped, so values quoted
   // inside messages (escaped XAML, `password=\"\u2026\"`) meet the detectors in their native form.
   try {

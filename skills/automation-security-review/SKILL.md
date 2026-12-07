@@ -90,7 +90,7 @@ node "<SKILL_DIR>/scripts/safe-copy.mjs" "<PROJECT_DIR>" "<TEMP_DIR>/copy/<PROJE
 uip rpa analyze --project-dir "<TEMP_DIR>/copy/<PROJECT_NAME>" --output json > "<TEMP_DIR>/analyze.json"
 uip agent review "<TEMP_DIR>/copy/<PROJECT_NAME>" --output json > "<TEMP_DIR>/agent-review.json"
 uip codedagent review "<TEMP_DIR>/copy/<PROJECT_NAME>" --output json > "<TEMP_DIR>/codedagent-review.json"
-node "<SKILL_DIR>/scripts/scan.mjs" --redact "<TEMP_DIR>/analyze.json"
+node "<SKILL_DIR>/scripts/scan.mjs" --redact "<TEMP_DIR>/analyze.json"   # Local-only: accepts only `uip ... --output json` output (exit 4 otherwise)
 ```
 
 `safe-copy.mjs` skips, at any depth: env files in every naming, key and certificate files, registry / tool / cloud credential files, `.git`, `node_modules`, virtual environments, symlinks, junctions and hard-linked files; it copies `uipath.json` and `appsettings*.json` with secret-named values blanked. Delete the copy and the output files afterwards. If a tool changed the target anyway, do not revert it (`git checkout`, restore, rewrite are writes too) — report the changed file under **Not Covered** and tell the user.
@@ -148,7 +148,7 @@ Use [security-report-template.md](assets/templates/security-report-template.md).
 | `--show` exits 3 | File is outside `--root` | Pass `--root "<TARGET_DIR>"`; never inspect files outside the target |
 | `--show` exits 4 | Data file in Local-only mode | Expected. Judge from rule, path, count. Pass `--mode full` only in Full mode |
 | `--show` exits 6, or `stats.filesTimedOut` not empty | File too large or adversarial for the per-file time budget | List the file under **Not Covered**; findings already reported for it stand |
-| Gateway in use but `gatewayConfirmed: false` | `reasons[]` names it: agent not identified (IDE host, managed seat), gateway set on a variable the agent does not read, another endpoint not on the gateway, a cloud-provider switch on, or the host path lacks `llmgateway` | Fix the named cause, or set `UIPATH_LLM_GATEWAY_HOSTS=<GATEWAY_HOST>` / `UIPATH_SECURITY_REVIEW_AGENT=<AGENT>` (see [data-egress-guide.md](references/data-egress-guide.md)), or answer the question |
+| Gateway in use but `gatewayConfirmed: false` | `reasons[]` names it: agent not identified (IDE host, managed seat), gateway set on a variable the agent does not read, another endpoint not on the gateway, a cloud-provider switch on, or the host path lacks `llmgateway` | Fix the named cause, or declare the host in `~/.uipath/security-review.json` / set `UIPATH_SECURITY_REVIEW_AGENT=<AGENT>` (see [data-egress-guide.md](references/data-egress-guide.md)), or answer the question |
 | `stats.officeFilesUnreadable` above 0 | `.xlsx` / `.docx` is not a zip (encrypted or legacy format), corrupt, has duplicate entries, or expands past the unzip cap; `stats.unreadableFiles` gives file and reason | List under **Not Covered**; ask the owner to check those files manually |
 | Tenant scan exits 5 | `uip` not logged in, not installed, or the first `uip` on PATH is not an npm install of `@uipath/cli` | Run `uip login` and select the tenant, or install the CLI with npm; re-run |
 | Tenant scan `errors[]` with 403 on some folders | Logged-in account lacks view rights there | Report under **Not Covered**, or re-run with an account that can read them |
