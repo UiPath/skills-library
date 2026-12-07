@@ -122,6 +122,19 @@ export function validateSkill(dir, folder, { schema, coreNames }) {
     }
   }
 
+  // A helper script ships with tests next to it (CONTRIBUTING.md): scripts/NAME.mjs needs scripts/NAME.test.mjs.
+  const scriptsDir = join(dir, "scripts");
+  if (existsSync(scriptsDir) && lstatSync(scriptsDir).isDirectory()) {
+    const files = readdirSync(scriptsDir);
+    for (const f of files) {
+      const m = /^(.+)\.(mjs|js|cjs|ts|py)$/.exec(f);
+      if (!m || /\.test$/.test(m[1])) continue;
+      // CI runs scripts/*.test.mjs with node --test (npm run test:skills), so that is the test a helper needs.
+      const t = join(scriptsDir, `${m[1]}.test.mjs`);
+      if (!(existsSync(t) && lstatSync(t).isFile())) errors.push(`scripts/${f}: no tests next to it (scripts/${m[1]}.test.mjs, run by npm run test:skills)`);
+    }
+  }
+
   const metaPath = join(dir, "recipe.json");
   if (!existsSync(metaPath)) {
     errors.push("missing recipe.json");
