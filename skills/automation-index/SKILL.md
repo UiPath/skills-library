@@ -2,7 +2,7 @@
 name: automation-index
 description: "Builds and queries a read-only, evidence-backed index of the UiPath automations deployed in an Orchestrator tenant, or in .nupkg packages or project sources. Records which applications, URLs, assets, credentials, queues, databases, libraries and robot accounts each automation uses, with file and line, and reviews them for hard-coded secrets, missing or unused assets, processes that never run, library drift, Workflow Analyzer violations and apps or URLs outside an allow list. Use when asked what applications, URLs or robot accounts our robots use, which processes read an asset or queue, what breaks if an application, website or library changes, what changed between releases, to map what is automated and what runs most, to audit or document many automations at once, or to check what is deployed against governance rules. Never builds, publishes, runs or changes anything. For one project's code quality use uipath-review; to change an automation use uipath-rpa; for Orchestrator operations use uipath-platform."
 compatibility: "Node.js 22.13 or later in the 22 line, or 24 or later (23 is not supported); no npm install. The crawl and analyze steps also need the uip CLI and a logged-in, ideally read-only, Orchestrator session."
-license: MIT
+license: Apache-2.0
 ---
 
 # Automation Index
