@@ -26,7 +26,7 @@ A team has replaced an automation (A, the source) with UiPath projects (B, the r
 
 ## Prerequisites
 
-- A: the source project folders, or another platform's export. When A is an export, the key writers read it the way `uipath-planner` reads that platform's export for extraction, and the report says that reading's accuracy is unmeasured.
+- A: the source project folders, or another platform's export. An export is read through the framework pack for its platform (Set up step 2), and the report says that reading's accuracy is unmeasured. The pack's script needs Python 3.12 or later.
 - B: the replacement's project folders, and the source of each library B calls, at the version B pins.
 - The owner's change list: the changes made on purpose (design notes, release notes, a list). Without one, every difference is reported `not listed`.
 - Node.js 18 or later for the scorer, `node <SKILL_DIR>/scripts/parity-score.mjs`, where `<SKILL_DIR>` is the folder holding this file. It uses built-in modules only, so there is nothing to install. It reads the key and grade files it is given, writes no file and prints its results.
@@ -36,9 +36,10 @@ A team has replaced an automation (A, the source) with UiPath projects (B, the r
 ### 1. Set up
 
 1. Ask only for what the request does not give: A and its components, B and its libraries, the change list, the documents and tests that describe A or the change (closed to graders), and a work folder outside both.
-2. **Pair the components.** Propose which B components take over which A components, from entry points and triggers; the user confirms. A component of A with no counterpart is not keyed; the report lists it as not migrated.
-3. **Plan the keys.** One key per A project; split a project too large for one context along its folders; key code shared by several projects once, in a key of its own. Budget by size, a library like a project: about 25 facts for a small one, 45–70 for a larger one, 80–110 for a large one. Form groups of keys one agent can write or grade in one context.
-4. Create `<WORK>/answer-key/`, `<WORK>/grades/`, `<WORK>/briefs/`. Copy [references/rubric.md](references/rubric.md) to `<WORK>/grades/rubric.md`.
+2. **A is another platform's export → resolve the pack that reads it.** Ask which framework pack to use: UiPath's (https://github.com/UiPath/business-logic-extraction), or another as a folder path or git URL. Unpack UiPath's from `https://github.com/UiPath/business-logic-extraction/archive/refs/heads/main.tar.gz` into `<WORK>/pack/` and clone a git URL there; a folder path is used as it is. `<PACK_DIR>` is the pack's root. Select the row of `<PACK_DIR>/README.md` § Frameworks whose detection matches A, and run the row's script before any agent reads A: `check` first, then `profile` and `cards`, writing to `<WORK>/inventory/`. No pack, or no row matches → stop: no key is written from a platform nobody has read. Note the pack, its commit or download date, and the row's folder for the report.
+3. **Pair the components.** Propose which B components take over which A components, from entry points and triggers; the user confirms. A component of A with no counterpart is not keyed; the report lists it as not migrated.
+4. **Plan the keys.** One key per A project, or per top-level object of an export as the inventory lists them; split a project too large for one context along its folders; key code shared by several projects once, in a key of its own. Budget by size, a library like a project, and an export object by the size of its rendering: about 25 facts for a small one, 45–70 for a larger one, 80–110 for a large one. Form groups of keys one agent can write or grade in one context.
+5. Create `<WORK>/answer-key/`, `<WORK>/grades/`, `<WORK>/briefs/`. Copy [references/rubric.md](references/rubric.md) to `<WORK>/grades/rubric.md`.
 
 ### 2. Keys
 

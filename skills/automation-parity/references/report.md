@@ -18,7 +18,7 @@ Each fact of the source's keys counts, core weighing 2 and detail 1; matched and
 
 ### Differences, core first
 
-| Fact | Tag | The source does (file:lines) | The replacement does (location) | Verdict | Ruling |
+| Fact | Tag | The source does (file:lines, or object and step ids) | The replacement does (location) | Verdict | Ruling |
 | --- | --- | --- | --- | --- | --- |
 
 ### Added
@@ -47,7 +47,7 @@ Each library the replacement calls, with its version, and each gap in it, stated
 
 - What each key left out, from the key writers' reports.
 - Facts marked `needs a run`, and whether a run settled them.
-- <When the source is another platform's export: the keys were written from its reading, whose accuracy for that platform is unmeasured.>
+- <When the source is another platform's export: the keys were written from its reading through <the pack, its commit or download date, the row's folder>, whose accuracy for that platform is unmeasured.>
 
 ## How far to trust it
 

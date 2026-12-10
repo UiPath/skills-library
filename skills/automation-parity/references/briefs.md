@@ -1,6 +1,6 @@
 # Briefs
 
-One section per role. Copy a section into `<WORK>/briefs/<role>.md`, replace every `<PLACEHOLDER>`, and give that file, and nothing else, to a fresh agent as its instructions. Placeholders used throughout:
+One section per role. Copy a section into `<WORK>/briefs/<role>.md`, replace every `<PLACEHOLDER>`, and give that file, and nothing else, to a fresh agent as its instructions. When the source is another platform's export, append § Reading an export to every brief. Placeholders used throughout:
 
 | Placeholder | Value |
 | --- | --- |
@@ -10,6 +10,7 @@ One section per role. Copy a section into `<WORK>/briefs/<role>.md`, replace eve
 | `<LIBRARIES>` | Each library the replacement calls: name, the version its project pins, the folder of its source at that version; or `none` |
 | `<CHANGE_LIST>` | The owner's change list files |
 | `<CLOSED>` | Every path the role must not open (each section says which) |
+| `<PACK_DIR>`, `<FRAMEWORK_FOLDER>` | For an export: the framework pack's root, and the folder its matching row names |
 
 ## Key writer
 
@@ -193,4 +194,17 @@ Write `<WORK>/grades/reconcile.md`:
 3. `## Items matched by nothing`: each item of the change list that no difference matches, with its quote.
 
 Final message, under 80 words: the counts per ruling, and each `owner check` in one line.
+```
+
+## Reading an export
+
+```markdown
+## Reading the source
+
+The source is another platform's export, read through the framework pack at `<PACK_DIR>`. The inventory of the whole export is in `<WORK>/inventory/`.
+
+- Before opening any export file, read `<PACK_DIR>/<FRAMEWORK_FOLDER>/source-guide.md` in full and the `<FRAMEWORK_FOLDER>` row of `<PACK_DIR>/README.md` § Frameworks. Never read `<PACK_DIR>/<FRAMEWORK_FOLDER>/docs/`.
+- Read the export as the row says. A structured export goes through the row's script, `dump` for one object and `cards` for the whole export, with its output in a folder of your own under `<WORK>/scratch/`; never read its files raw. An export of code is read as its files, as the row and the source guide say.
+- Settle what the source does against the export itself: a structured export through the script's `raw` command, code in the cited lines.
+- Wherever this brief says source lines or `<file>:<lines>`, cite a structured export by the object and the step ids its rendering shows; code keeps file and lines. Fixed-string searches of a structured export run over its renderings.
 ```
