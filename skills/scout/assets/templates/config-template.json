@@ -1,0 +1,29 @@
+{
+  "project": "<APP_NAME>",
+  "target": {
+    "process": "<PROCESS_NAME>",
+    "title": "",
+    "url": "",
+    "launch": "<EXECUTABLE_PATH>"
+  },
+  "sources": {
+    "repositories": [],
+    "documentation": []
+  },
+  "safety": {
+    "allowed_processes": ["<PROCESS_NAME>"],
+    "allowed_urls": [],
+    "allowed_effects": []
+  },
+  "session": {
+    "automation_tool": "<AUTOMATION_TOOL>",
+    "time_limit_minutes": 30
+  },
+  "tests": {
+    "project_dir": "<TEST_PROJECT_DIR>",
+    "mode": "xaml"
+  },
+  "test_manager": {
+    "project_key": ""
+  }
+}

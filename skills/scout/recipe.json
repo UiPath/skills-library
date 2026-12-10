@@ -1,0 +1,11 @@
+{
+  "$schema": "../../schemas/recipe.schema.json",
+  "name": "scout",
+  "kind": "skill",
+  "authors": [
+    { "github": "danmunteanu1" }
+  ],
+  "products": ["Studio", "Test Manager"],
+  "tier": "community",
+  "cli_version": "1.208.0"
+}
