@@ -95,6 +95,7 @@ References (`${VAR}`, `<PLACEHOLDER>`, `[expression]`, `process.env.X`, `in_Conf
 ## Limits
 
 - Regex + checksum detection. Names, addresses, and free-text clinical notes are not detected — Full-mode judgment covers them only in files the agent may read.
+- Dependency, tool and build folders are not walked: `node_modules`, `.git`, `.venv`, `venv`, `__pycache__`, `.nuget`, `.vs`, `.idea`, `.agent-builder`, `.pytest_cache`, `.mypy_cache`, `obj`, and, under a `packages` folder, each subfolder that holds a restored NuGet package (a `.nupkg` or `.nuspec`). Everything else under `packages/` is scanned, so a JS/TS workspace is covered. Each skipped folder is counted in `stats.dirsSkipped` and listed in `stats.skippedDirs`.
 - Files over 2 MB (20 MB for Office files) are skipped, counted in `stats.filesSkippedLarge` and listed in `stats.skippedFiles`.
 - PDFs, images, and binary formats are not scanned; they are counted in `stats.filesNotScanned` with a per-extension breakdown in `stats.notScannedTypes`. Extensionless files are scanned when they read as text (scripts, `Dockerfile`, `kubeconfig`, `Jenkinsfile`). List what was not scanned under **Not Covered**.
 - Git history is not scanned — only the working tree. A secret deleted in the working tree may still be in history.

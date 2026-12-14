@@ -391,3 +391,32 @@ test("adv: personal data in resource names is masked (digit runs, emails)", () =
   assert.ok(!out.includes(s) && !out.includes(s.replace(/-/g, "_")), "SSN-shaped bucket name printed");
   assert.ok(!out.includes(mail.split("@")[0]), "email user name printed");
 });
+
+// ═════════════════════════════ PR #11 review, round 2 ═════════════════════════════
+
+test("round 2 (4): resource keys and --whoami keep their digits", () => {
+  const t = { ...fixture.tenant, tenant: "Prod2025", org: "acme-org-42" };
+  const who = runScan(t, ["--whoami"]);
+  assert.equal(who.r.status, 0, who.r.stderr);
+  const w = JSON.parse(who.r.stdout);
+  assert.equal(w.tenant, "Prod2025");
+  assert.equal(w.organization, "acme-org-42");
+  const findings = fullJson.findings;
+  const job = findings.find((f) => f.resource.kind === "job");
+  assert.ok(fixture.tenant.jobs.some((j) => j.Key === job.resource.key), `job key whole: ${job.resource.key}`);
+  const qi = findings.find((f) => f.resource.kind === "queue-item");
+  assert.ok(fixture.tenant.queueItems.some((q) => String(q.Id) === qi.resource.key), `queue item id whole: ${qi.resource.key}`);
+});
+
+test("round 2 (5): Text asset names match on whole words, not substrings", () => {
+  const t = structuredClone(fixture.tenant);
+  const harmless = ["DisasterRecoveryContact", "PassengerListPath", "TokenizerModel"];
+  t.assets = [
+    ...harmless.map((Name) => ({ Key: guid(), Name, ValueType: "Text", value: "C:\\Data\\lists\\current-list.xlsx", folder: "Shared" })),
+    { Key: guid(), Name: "SmtpPass", ValueType: "Text", value: secret(), folder: "Shared" },
+    { Key: guid(), Name: "Azure_SAS", ValueType: "Text", value: secret(), folder: "Shared" },
+  ];
+  const j = parse(runScan(t, ["--json"]));
+  const named = j.findings.filter((f) => f.rule === "ORCH_SECRET_AS_TEXT_ASSET").map((f) => f.resource.name).sort();
+  assert.deepEqual(named, ["Azure_SAS", "SmtpPass"]);
+});

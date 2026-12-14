@@ -200,7 +200,12 @@ if (opt['--egress-check']) {
 
 // ───────────────────────────── shared state ─────────────────────────────
 
-const SKIP_DIRS = new Set(['node_modules', '.git', '.venv', 'venv', '__pycache__', '.nuget', 'packages', '.vs', '.idea', '.agent-builder', '.pytest_cache', '.mypy_cache', 'obj']);
+const SKIP_DIRS = new Set(['node_modules', '.git', '.venv', 'venv', '__pycache__', '.nuget', '.vs', '.idea', '.agent-builder', '.pytest_cache', '.mypy_cache', 'obj']);
+// `packages` is a NuGet restore folder (packages.config projects) or the source of a JS/TS workspace:
+// inside it, only a subfolder holding a restored NuGet package (a .nupkg or .nuspec) is skipped.
+function isNugetPackage(abs) {
+  try { return readdirSync(abs).some(n => /\.(nupkg|nuspec)$/i.test(n)); } catch { return false; }
+}
 const TEXT_EXT = new Set(['.xaml', '.cs', '.vb', '.json', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.md', '.txt', '.csv', '.tsv', '.xml',
   '.yaml', '.yml', '.config', '.ini', '.toml', '.properties', '.env', '.flow', '.bpmn', '.uipx', '.sql', '.ps1', '.sh', '.bat', '.cmd', '.html', '.htm',
   '.http', '.rest', '.log', '.cfg', '.conf', '.jsonl', '.ndjson', '.case', '.uiproj', '.settings', '.tf', '.tfvars', '.dockerfile', '.npmrc', '.pypirc', '.netrc',
@@ -219,7 +224,7 @@ const FILE_BUDGET_MS = Math.max(50, parseInt(process.env.SECURITY_REVIEW_FILE_BU
 
 let root = null;
 const findings = [];
-const stats = { filesScanned: 0, filesSkippedLarge: 0, skippedFiles: [], filesSkippedBinary: 0, filesNotScanned: 0, notScannedTypes: {}, filesTimedOut: [], officeFilesScanned: 0, officeFilesUnreadable: 0, unreadableFiles: [], syntheticMarkers: [] };
+const stats = { dirsSkipped: 0, skippedDirs: [], filesScanned: 0, filesSkippedLarge: 0, skippedFiles: [], filesSkippedBinary: 0, filesNotScanned: 0, notScannedTypes: {}, filesTimedOut: [], officeFilesScanned: 0, officeFilesUnreadable: 0, unreadableFiles: [], syntheticMarkers: [] };
 const note = (list, v) => { if (list.length < 50) list.push(v); };
 
 // Fingerprints are keyed with a per-run random salt: a plain hash of a low-entropy value
@@ -381,6 +386,11 @@ function secretWordIndex(ws) {
   }
   return last;
 }
+// A one-word `pass` key is a password when a user key sits in the same object (nodemailer
+// `auth: { user, pass }`, `"Smtp": { "User": …, "Pass": … }`): checked within 200 characters either side.
+const USER_KEY_RE = /(["']?)(?:user(?:[_-]?name)?|login)\1[ \t]{0,16}(?:=>|:=|[:=])/i;
+const lonePass = key => /^pass$/i.test(String(key).replace(/^["']|["']$/g, ''));
+const passNextToUser = (text, s, e) => USER_KEY_RE.test(text.slice(Math.max(0, s - 200), s)) || USER_KEY_RE.test(text.slice(e, e + 200));
 function keyIsSecret(key) {
   const ws = words(key);
   if (ws.some(w => META_ANY.has(w))) return false;
@@ -542,7 +552,7 @@ function scanSecrets(rel, text) {
   if (CONFIG_EXT.test(rel)) {
     for (const u of each(UNQUOTED_RE, text)) {
       const key = u[1], v = u[2].trim();
-      if (!keyIsSecret(key) || SHOW_SAFE.test(v)) continue;
+      if (!(keyIsSecret(key) || (lonePass(key) && passNextToUser(text, u.index, u.index + u[0].length))) || SHOW_SAFE.test(v)) continue;
       const [s, e] = span(u, 2);
       mark(s, e);
       if (PLACEHOLDER.test(v) || v.length < 4) continue;
@@ -595,7 +605,7 @@ function scanSecrets(rel, text) {
   scanMoreLiterals(rel, text);
   for (const m of each(ASSIGN_RE, text)) {
     const key = m[2], v = m[4].trim();
-    if (!keyIsSecret(key) || SHOW_SAFE.test(v)) continue;
+    if (!(keyIsSecret(key) || (lonePass(key) && passNextToUser(text, m.index, m.index + m[0].length))) || SHOW_SAFE.test(v)) continue;
     const [s, e] = span(m, 4);
     mark(s, e);
     if (PLACEHOLDER.test(v) || v.length < 6) continue;
@@ -1179,7 +1189,12 @@ function walk(dirAbs) {
   for (const e of entries) {
     const abs = join(dirAbs, e.name);
     const rel = relative(root, abs) || e.name;
-    if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name)) walk(abs); continue; }
+    if (e.isDirectory()) {
+      // Every skipped folder is counted and listed, so the report can name it under Not Covered.
+      if (SKIP_DIRS.has(e.name) || (basename(dirAbs).toLowerCase() === 'packages' && isNugetPackage(abs))) { stats.dirsSkipped++; note(stats.skippedDirs, safePath(rel)); }
+      else walk(abs);
+      continue;
+    }
     if (e.name === '.synthetic-data') note(stats.syntheticMarkers, safePath(relative(root, dirAbs) || '.'));
     if (!e.isFile()) continue; // symlinks are never followed
     const ext = extname(e.name).toLowerCase();
@@ -1411,7 +1426,10 @@ if (opt['--show']) {
     text = maskWhole(`${relLabel}#${z.parts[0].part}`, text, '.xml', { zipPart: true, configBook: /config/i.test(basename(fr)) });
   } else {
     if (statSync(fr).size > MAX_BYTES) { process.stderr.write('refused: file over the size cap\n'); process.exit(2); }
-    const raw = readFileSync(fr, 'utf8').replace(/^\uFEFF/, '');
+    // Decoded the same way the walk reads it (UTF-16 with a BOM included): a file read as UTF-8
+    // here would put a NUL between characters, so no detector would match and the value would print.
+    const raw = decodeText(readFileSync(fr));
+    if (raw === null) { process.stderr.write('refused: binary or undecodable file\n'); process.exit(3); }
     text = maskWhole(relLabel, raw, ext);
   }
   const lines = text.split(/\r?\n/);
@@ -1435,7 +1453,7 @@ if (opt['--redact']) {
   if (f === '-') {
     const buf = readFileSync(0);
     if (buf.length > MAX_BYTES) { process.stderr.write('refused: input over the size cap\n'); process.exit(2); }
-    raw = buf.toString('utf8');
+    raw = decodeText(buf);
   } else {
     if (mode !== 'full') {
       process.stderr.write('refused: in local mode --redact reads only piped `uip ... --output json` output (`--redact -`); a file path requires --mode full (user chose Full review or gateway confirmed)\n');
@@ -1447,9 +1465,9 @@ if (opt['--redact']) {
     // Same link guards as --show: a link can make another file look like a tool output.
     if (lst.isSymbolicLink() || st.nlink > 1) { process.stderr.write('refused: --redact file is a link\n'); process.exit(3); }
     if (st.size > MAX_BYTES) { process.stderr.write('refused: file over the size cap\n'); process.exit(2); }
-    raw = readFileSync(f, 'utf8');
+    raw = decodeText(readFileSync(f));
   }
-  raw = raw.replace(/^\uFEFF/, '');
+  if (raw === null) { process.stderr.write('refused: binary or undecodable input\n'); process.exit(3); }
   // Local-only also checks the shape: a JSON object with the CLI's Result envelope.
   if (mode !== 'full') {
     let envelope = false;
@@ -1482,10 +1500,21 @@ if (opt['--redact']) {
 
 // ───────────────────────────── --stdin (tenant content) ─────────────────────────────
 
+let secretNames = null;
 if (opt['--stdin']) {
   let input;
-  try { input = JSON.parse(readFileSync(0, 'utf8')); } catch { usage('--stdin expects {"files":[{"name","text"}]} JSON'); }
+  try { input = JSON.parse(readFileSync(0, 'utf8')); } catch { usage('--stdin expects {"files":[{"name","text"}],"names":[…]} JSON'); }
   root = '(stdin)';
+  // Resource names (tenant asset names) judged by the same whole-word rule as keys in project files,
+  // plus the asset-only shapes: connection strings and SAS.
+  if (Array.isArray(input?.names)) {
+    secretNames = input.names.slice(0, 10000).map(n => {
+      const ws = words(n);
+      if (ws.some(w => META_ANY.has(w))) return false;
+      const pair = (x, y) => ws.some((w, i) => w === x && ws[i + 1] === y);
+      return keyIsSecret(n) || ws.some(w => ['sas', 'connstr', 'connectionstring'].includes(w)) || pair('connection', 'string') || pair('conn', 'str');
+    });
+  }
   for (const f of Array.isArray(input?.files) ? input.files : []) {
     const name = safePath(String(f?.name || 'input.txt')).replace(/[\\/]/g, '_');
     const text = String(f?.text ?? '');
@@ -1508,12 +1537,13 @@ const unique = findings.filter(f => { const k = `${f.rule}|${f.file}|${f.line}|$
 const order = { critical: 0, warning: 1, info: 2 };
 unique.sort((a, b) => order[a.severity] - order[b.severity] || a.file.localeCompare(b.file) || a.line - b.line);
 const counts = unique.reduce((c, f) => (c[f.severity]++, c), { critical: 0, warning: 0, info: 0 });
-const result = { root: safePath(root), gitRepo: gitTracked !== null, stats, counts, findings: unique };
+const result = { root: safePath(root), gitRepo: gitTracked !== null, stats, counts, findings: unique, ...(secretNames ? { secretNames } : {}) };
 
 let output;
 if (opt['--json']) output = JSON.stringify(result, null, 2);
 else {
   const lines = [`Scanned ${stats.filesScanned} text file(s) and ${stats.officeFilesScanned} Office file(s) under ${safePath(root)}` +
+    (stats.dirsSkipped ? ` (${stats.dirsSkipped} folder(s) not walked: ${stats.skippedDirs.join(', ')})` : '') +
     (stats.filesSkippedLarge ? ` (${stats.filesSkippedLarge} skipped as too large)` : '') +
     (stats.officeFilesUnreadable ? ` (${stats.officeFilesUnreadable} Office file(s) unreadable)` : '') +
     (stats.filesTimedOut.length ? ` (${stats.filesTimedOut.length} file(s) ran out of time budget)` : ''),

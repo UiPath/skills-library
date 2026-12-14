@@ -170,6 +170,15 @@ function clean(s, max = 48) {
     .replace(/[^A-Za-z0-9_.\-\/<>]/g, '_');
   return t.length > max ? t.slice(0, max) + '…' : t;
 }
+// Organization, tenant and host: admin-chosen identifiers, shown so the user can confirm the scope
+// (Prod2025 vs Prod2026). Emails masked and charset reduced, digits kept.
+function cleanId(s, max = 48) {
+  const t = String(s ?? '').replace(/[^\s@]{1,64}@[^\s@]{1,253}/g, '<email>').replace(/[^A-Za-z0-9_.\-\/<>]/g, '_');
+  return t.length > max ? t.slice(0, max) + '…' : t;
+}
+// Resource keys (GUIDs, numeric Ids) are system-generated, never personal data: kept whole so the
+// owner can open the job or queue item a finding points to.
+const resourceKey = s => String(s ?? '').replace(/[^A-Za-z0-9\-]/g, '').slice(0, 40);
 const token = (s, max) => String(s ?? '').replace(/[^A-Za-z0-9_]/g, '').slice(0, max);
 // Field paths are built from content keys (SpecificContent, arguments); a key can itself be personal
 // data (an email, an SSN, a name). Only identifier-shaped keys without long digit runs are shown.
@@ -272,7 +281,7 @@ async function main() {
   }
   let host = '';
   try { host = new URL(String(ld.BaseUrl)).host; } catch {}
-  const target = { organization: clean(ld.Organization), tenant: clean(ld.Tenant), host: clean(host, 96), folderFilter: folderFilter ? clean(folderFilter, 128) : null };
+  const target = { organization: cleanId(ld.Organization), tenant: cleanId(ld.Tenant), host: cleanId(host, 96), folderFilter: folderFilter ? clean(folderFilter, 128) : null };
   if (opts['--whoami']) { process.stdout.write(JSON.stringify(target, null, 2) + '\n'); return; }
 
   const allFolders = await listAll(['or', 'folders', 'list'], [], 5000, 'folders');
@@ -284,12 +293,14 @@ async function main() {
   const folderPathByKey = new Map(allFolders.map(f => [String(f.Key), f.FullyQualifiedName ?? f.Path]));
   const folderPathById = new Map(allFolders.filter(f => f.Id !== undefined).map(f => [String(f.Id), f.FullyQualifiedName ?? f.Path]));
   const folderOf = o => o.OrganizationUnitFullyQualifiedName || o.FolderPath || folderPathByKey.get(String(o.FolderKey ?? '')) || folderPathById.get(String(o.OrganizationUnitId ?? '')) || '';
-  const res = (kind, folder, name, key) => ({ kind, folder: clean(folder || '(unknown folder)', 128), name: clean(name), ...(key ? { key: clean(key, 40) } : {}) });
+  const res = (kind, folder, name, key) => ({ kind, folder: clean(folder || '(unknown folder)', 128), name: clean(name), ...(key ? { key: resourceKey(key) } : {}) });
   // Per folder when scoped (never fetch tenant-wide and filter), tenant-wide in one call otherwise.
   const scoped = Boolean(FILTER);
 
   // ── Assets: list types; read values of Text assets only.
-  const SECRET_NAME = /(pass(word|wd|phrase)?|pwd|secret|token|api[_\- ]?key|apikey|client[_\- ]?secret|private[_\- ]?key|connection[_\- ]?string|conn[_\- ]?str|credential|auth[_\- ]?key|access[_\- ]?key|sas)/i;
+  // Asset names are judged after the fetch, by scan.mjs on whole words (as keys in project files),
+  // so DisasterRecoveryContact, PassengerListPath or TokenizerModel are not read as sas / pass / token.
+  const assetNameChecks = []; // { name, r, field, count }
   let assetRows = []; // { asset, folderPath, folderKey }
   if (scoped) {
     const seen = new Set();
@@ -335,8 +346,7 @@ async function main() {
     for (const kv of Array.isArray(v.KeyValueList) ? v.KeyValueList : []) if (kv && typeof kv.Value === 'string' && kv.Value) values.push(['KeyValueList', kv.Value]);
     record(`asset:${a.Key}`, r, values.map(([field, x]) => [field, x, String(a.Name || 'value')]));
     const real = values.filter(([, x]) => x.trim().length >= 6 && !/^(x+|\*+|<[^>]*>|changeme|placeholder|todo|tbd|none|null|n\/a)$/i.test(x.trim()));
-    if (SECRET_NAME.test(String(a.Name)) && real.length)
-      add('ORCH_SECRET_AS_TEXT_ASSET', 'critical', r, real[0][0], `Text asset named like a credential holds ${real.length} non-placeholder value(s); anyone with asset view rights reads them in clear`);
+    if (real.length) assetNameChecks.push({ name: String(a.Name ?? ''), r, field: real[0][0], count: real.length });
   });
 
   // ── Queue items: newest sample (the CLI sorts by Id desc).
@@ -491,12 +501,17 @@ async function main() {
 
   // ── Run the local detectors over everything collected, in memory (stdin), with a timeout.
   const byName = new Map([...files.values()].map(f => [f.name, f]));
-  if (files.size) {
-    const input = JSON.stringify({ files: [...files.values()].map(f => ({ name: f.name, text: f.lines.join('\n') + '\n' })) });
+  if (files.size || assetNameChecks.length) {
+    const input = JSON.stringify({ files: [...files.values()].map(f => ({ name: f.name, text: f.lines.join('\n') + '\n' })), names: assetNameChecks.map(c => c.name) });
     const r = spawnSync(process.execPath, [join(HERE, 'scan.mjs'), '--stdin', '--json'], { input, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: SCAN_TIMEOUT_MS, killSignal: 'SIGKILL', windowsHide: true });
     let scan = null;
     try { if (r.status === 0) scan = JSON.parse(r.stdout); } catch { /* reported below */ }
     if (!scan) pushError({ command: 'scan.mjs', result: r.error?.code === 'ETIMEDOUT' || r.signal ? 'Timeout' : 'Failure', errorCode: 'detector_run_failed' });
+    if (scan && !Array.isArray(scan.secretNames) && assetNameChecks.length) truncate(`Text asset names not checked: ${assetNameChecks.length}`);
+    assetNameChecks.forEach((c, i) => {
+      if (scan?.secretNames?.[i] === true)
+        add('ORCH_SECRET_AS_TEXT_ASSET', 'critical', c.r, c.field, `Text asset named like a credential holds ${c.count} non-placeholder value(s); anyone with asset view rights reads them in clear`);
+    });
     if (scan?.stats?.filesSkippedLarge) truncate(`content containers not scanned (over the size cap): ${scan.stats.filesSkippedLarge}`);
     if (scan?.stats?.filesTimedOut?.length) truncate(`content containers scanned in part (time budget): ${scan.stats.filesTimedOut.length}`);
     for (const sf of scan?.findings || []) {

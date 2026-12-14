@@ -1192,3 +1192,73 @@ test("'pass' names a password only as a qualified last word; ALL_CAPS values wit
   assert.equal(byRule(res, "SEC_HARDCODED_SECRET").filter((f) => f.file === "mail.yaml").length, 1, "SMTP_PASS missed");
   assert.ok(!res.raw.includes(pw) && !res.raw.includes(caps), "value leaked");
 });
+
+// ═════════════════════════════ PR #11 review, round 2 ═════════════════════════════
+
+test("round 2 (1): --show decodes a UTF-16 file the way the walk does, and masks its secret", () => {
+  const pw = secret();
+  const body = `# deploy\r\n$dbPassword = "${pw}"\r\n`;
+  const le = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(body, "utf16le")]);
+  const beBody = Buffer.from(body, "utf16le"); beBody.swap16();
+  const be = Buffer.concat([Buffer.from([0xfe, 0xff]), beBody]);
+  const dir = project({ "deploy.ps1": le, "deploy-be.ps1": be });
+  const res = scan(dir);
+  for (const f of ["deploy.ps1", "deploy-be.ps1"]) {
+    assert.ok(res.findings.some((x) => x.file === f && x.rule === "SEC_HARDCODED_SECRET" && x.line === 2), `${f} reported`);
+    const o = run(["--show", join(dir, f), "--line", "2", "--root", dir]);
+    assert.equal(o.status, 0, o.stderr);
+    assert.match(o.stdout, /\$dbPassword‹REDACTED›/, "line printed decoded, value masked");
+    assertNoLeak(o.stdout.replace(/\?/g, ""), [pw], `--show ${f}`);
+  }
+});
+
+test("round 2 (1): --show refuses a file that is not text", () => {
+  const dir = project({ "blob.ps1": Buffer.from([0x41, 0x00, 0x42, 0x00, 0x43]) });
+  const o = run(["--show", join(dir, "blob.ps1"), "--line", "1", "--root", dir]);
+  assert.equal(o.status, 3);
+  assert.equal(o.stdout, "");
+});
+
+test("round 2 (2): packages/ of a JS workspace is scanned; NuGet package folders under it are skipped and listed", () => {
+  const key = rnd(20);
+  const dir = project({
+    "packages/app/src/config.ts": `export const cfg = { apiKey: "${key}" };\n`,
+    "packages/Newtonsoft.Json.13.0.1/Newtonsoft.Json.13.0.1.nupkg": "x",
+    "packages/Newtonsoft.Json.13.0.1/lib/notes.txt": `apiKey = "${rnd(20)}"\n`,
+    "node_modules/x/index.js": "module.exports = 1;\n",
+    "a.js": "1;\n",
+  });
+  const res = scan(dir);
+  assert.ok(res.findings.some((f) => /config\.ts$/.test(f.file) && f.rule === "SEC_HARDCODED_SECRET"), "workspace source scanned");
+  assert.ok(!res.findings.some((f) => /Newtonsoft/.test(f.file)), "NuGet package not scanned");
+  assert.equal(res.stats.dirsSkipped, 2);
+  assert.deepEqual(res.stats.skippedDirs.map((p) => p.replace(/\\/g, "/")).sort(), ["node_modules", "packages/Newtonsoft.Json.13.0.1"]);
+  assertNoLeak(res.raw, [key], "scan");
+});
+
+test("round 2 (3): a lone `pass` key next to a user key is a password (nodemailer, appsettings)", () => {
+  const a = secret(), b = secret();
+  const dir = project({
+    "src/mail.js": `const t = nodemailer.createTransport({ host: "smtp.example.test", auth: { user: "svc_mail", pass: "${a}" } });\n`,
+    "appsettings.json": `{\n  "Smtp": {\n    "User": "svc",\n    "Pass": "${b}"\n  }\n}\n`,
+    "tests/t.py": `def f(on_pass, pass_threshold):\n    pass\nresult = {"status": "pass", "pass": "yes-it-did"}\n`,
+  });
+  const res = scan(dir);
+  const files = byRule(res, "SEC_HARDCODED_SECRET").map((f) => f.file.replace(/\\/g, "/"));
+  assert.ok(files.includes("src/mail.js") && files.includes("appsettings.json"), JSON.stringify(files));
+  assert.ok(!files.some((f) => f.endsWith("t.py")), "pass without a user key is not a password");
+  assertNoLeak(res.raw, [a, b], "scan");
+  for (const [f, ln] of [["src/mail.js", 1], ["appsettings.json", 4]]) {
+    const o = run(["--show", join(dir, f), "--line", String(ln), "--root", dir]);
+    assert.equal(o.status, 0, o.stderr);
+    assertNoLeak(o.stdout, [a, b], `--show ${f}`);
+  }
+});
+
+test("round 2 (5): --stdin names are judged on whole words", () => {
+  const names = ["DisasterRecoveryContact", "PassengerListPath", "TokenizerModel", "PasswordAssetName", "BypassFlag", "Pass",
+    "SAP Password", "SmtpPass", "ApiToken", "ClientSecret", "DbConnectionString", "Azure_SAS", "Conn Str Prod"];
+  const r = run(["--stdin", "--json"], { input: JSON.stringify({ files: [], names }) });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).secretNames, names.map((_, i) => i >= 6));
+});

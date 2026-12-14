@@ -44,7 +44,7 @@
 
 ## Not Covered
 
-<!-- Mode limits (local-only → no judgment review), missing tools, skipped large/binary files, PDFs/images in data folders, git history not scanned, tenant command errors and caps, tenant areas the scan never reads. -->
+<!-- Mode limits (local-only → no judgment review), missing tools, skipped folders (`stats.skippedDirs`), skipped large/binary files, PDFs/images in data folders, git history not scanned, tenant command errors and caps, tenant areas the scan never reads. -->
 
 ## Next Steps
 
