@@ -1,0 +1,11 @@
+{
+  "$schema": "../../schemas/recipe.schema.json",
+  "name": "automation-parity",
+  "kind": "skill",
+  "authors": [
+    { "github": "danmunteanu1" }
+  ],
+  "products": ["Studio"],
+  "tier": "community",
+  "cli_version": "1.208.0"
+}
