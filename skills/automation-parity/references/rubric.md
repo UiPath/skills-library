@@ -34,5 +34,5 @@ An effect of the replacement matches a key fact when both do the same operation 
 ## Evidence
 
 - Grade what the code and configuration do, never what a comment, README or design document says they do.
-- A run decides any fact it proves or disproves: a script step run over inputs you write, a test that exercises the real code path. A test the replacement ships counts only when it runs the real code, not a stub.
+- A run decides any fact it proves or disproves: a script step run over inputs you write, a test that exercises the real code path. Run a test the replacement ships only when it calls no tenant and no other system; it counts only when it runs the real code, not a stub.
 - Read the source only to settle what a key fact means. A key fact the source contradicts is graded as written and reported as a key defect, with the source lines.
