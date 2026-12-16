@@ -130,7 +130,7 @@ test("score: re-grades apply in order, verdicts count in a fixed order, ties rou
   ]);
 });
 
-test("disagree: differing verdicts and ungraded facts below met, sorted by fact number", () => {
+test("disagree: differing verdicts and ungraded facts below met, sorted by fact number; decided facts skipped", () => {
   const firstA = write("first-a.md", [
     "## claims",
     "| Fact | Tag | Verdict |",
@@ -138,6 +138,9 @@ test("disagree: differing verdicts and ungraded facts below met, sorted by fact 
     "| F2 | detail | missing |",
     "| F1 | core | met |",
     "| F4 | detail | met |",
+    "| F5 | core | missing |",
+    "## Re-grade",
+    "- claims F5: missing -> decided (intended: C1)",
   ]);
   const firstB = write("first-b.md", ["## claims", "| Fact | Tag | Verdict |", "| F3 | core | partial |"]);
   const second = write("second.md", [
@@ -146,6 +149,7 @@ test("disagree: differing verdicts and ungraded facts below met, sorted by fact 
     "| F1 | core | wrong |",
     "| F10 | core | met |",
     "| F4 | detail | met |",
+    "| F5 | core | partial |",
   ]);
   const { status, lines } = run("disagree", `${firstA},${firstB}`, second);
   assert.equal(status, 0);

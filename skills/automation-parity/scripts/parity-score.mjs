@@ -21,7 +21,8 @@ win.
       points per key: met and decided 1, partial 0.5, missing and wrong 0; core weighs 2, detail 1; then the total
   node parity-score.mjs disagree FIRST.md[,...] SECOND.md[,...]
       each fact whose verdicts differ between the first grades and the second (the verification), and each fact
-      below met in the first grades that the second never graded
+      below met in the first grades that the second never graded; a fact the first grades mark decided is
+      skipped, since reconciliation set it
 `;
 
 const POINTS = { met: 1, decided: 1, partial: 0.5, missing: 0, wrong: 0 };
@@ -247,6 +248,7 @@ function cmdDisagree(first, second) {
   const secondGrades = readGrades(second.split(","));
   let n = 0;
   for (const grade of [...firstGrades.values()].sort(byKeyThenFactNumber)) {
+    if (grade.verdict === "decided") continue;
     const again = secondGrades.get(gradeId(grade.key, grade.fact));
     const label = `${grade.key} ${grade.fact} [${grade.tag}]: ${grade.verdict}`;
     if (again && again.verdict !== grade.verdict) {

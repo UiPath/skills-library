@@ -141,7 +141,7 @@ Search the source for the same behaviour: for an effect, the same operation on t
 - `not keyed`: the source has it and no key fact states it; cite the source lines;
 - `same as <id>`: another listed addition is the same behaviour;
 - `internal`: internal storage or its mechanics, as the rubric defines them;
-- `no behaviour`: a change of structure, naming or layout, which the rubric does not charge.
+- `no behaviour`: a change of structure, naming or layout, or a shipped test, which the rubric does not charge.
 
 ## Output
 

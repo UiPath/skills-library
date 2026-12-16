@@ -30,6 +30,7 @@ An effect of the replacement matches a key fact when both do the same operation 
 - Values that belong to the source tenant and that the replacement replaces with its own: connection ids, folder keys, user ids. Their shape and where they are used are still charged.
 - An exception's class where the error ends the run and nothing catches it: the message and the outcome decide.
 - Code of the source that no input reaches, as shipped, and values it reads or computes that nothing uses: a fact about them is met by a replacement that lacks them.
+- Tests the replacement ships: they are evidence (§ Evidence), never an addition.
 
 ## Evidence
 
