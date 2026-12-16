@@ -22,7 +22,7 @@ A bug repro whose latest **Result** in `.scout/tests.md` is `Passed` or `Not rep
 ## Procedure
 
 1. Read `test-specs.md`, `.scout/tests.md`, `review.md` and `published.md` when it exists. Leave out every item `published.md` already lists.
-2. List what will be created: test case names, the execution, defects with severity, bug repros held for decision. Show the list; wait for the user's yes. Drop what they exclude.
+2. List what will be created: test case names, the execution, defects with severity and the `Actual:` text that goes out as each one's tester comment, bug repros held for decision. Show the list; wait for the user's yes. Drop what they exclude.
 3. Invoke `uipath-test` with the approved list.
 4. Record each item as soon as it is created: Test Manager test case keys in the **Test Manager** column of `.scout/tests.md`; the execution id and each defect id with its `O-<NNN>` in `published.md` in the session folder. A partial failure then leaves an exact record for the next run.
 5. Print what was created, with keys and tracker links when the defect sync reports them.

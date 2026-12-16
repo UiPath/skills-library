@@ -28,7 +28,7 @@ Keep each shell call within the shell tool's time limit. A call that outlives it
 
 1. List the top-level windows and browser tabs with the automation tool. Write each one that passes the allowlist to `baseline` in `session.json` as `{ "title", "process", "url" }`; record nothing about other windows.
 2. Pick the target that passes the allowlist (SKILL.md Critical Rule 3). Keep its title, process and URL in working memory: element references change with every list and capture, identities do not.
-3. Target absent → launch it. Web: open its URL with the tool. Desktop: the OS launcher (Windows `powershell.exe -NoProfile -Command "Start-Process -FilePath '<EXECUTABLE_PATH>'"`, macOS `open "<APP_PATH>"`). List again.
+3. Target absent → launch it. Web: open its URL with the tool. Desktop: the OS launcher, the path one single-quoted argument escaped for the shell that parses it (Windows, in PowerShell: `Start-Process -FilePath '<EXECUTABLE_PATH>'`, each `'` in the path doubled; macOS: `open '<APP_PATH>'`, each `'` written `'\''`). List again.
 4. Target still absent, or the tool reports it cannot reach it (browser extension missing, elevation required) → follow the tool's guidance; when the user must act, end the session as `aborted` with the reason.
 
 ## Loop

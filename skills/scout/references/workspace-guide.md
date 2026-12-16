@@ -34,7 +34,7 @@ Per-app workspace: config, scaffold, test project, sessions, session lookup, cou
 | `sources.repositories` | no | Local clones of the application's source; plan reads their git history |
 | `sources.documentation` | no | Documentation URLs or local file paths; plan turns them into verification charters, sessions check behaviour against them |
 | `safety.allowed_processes` | yes, non-empty unless `allowed_urls` set | Processes whose windows the explorer may act on |
-| `safety.allowed_urls` | no | URL prefixes of browser tabs the explorer may act on |
+| `safety.allowed_urls` | no | Origins, optionally with a path, of browser tabs the explorer may act on |
 | `safety.allowed_effects` | no | Effects outside the app the charter may trigger, in words (e.g. "submit orders to the test backend") |
 | `session.automation_tool` | yes | Tool the explorer inspects and drives the application with (§ Automation Tool) |
 | `session.time_limit_minutes` | no, default 30 | Session time box |
