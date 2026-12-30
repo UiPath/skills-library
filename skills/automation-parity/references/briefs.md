@@ -132,6 +132,7 @@ Grade the facts and additions listed, and no others.
 1. Re-read the key fact in full, then the source lines it cites. Where they do not do what the fact states, the fact is a key error: write what the source does, with its lines, and grade the fact as written.
 2. Search the replacement and each library for every value the fact states, with a fixed-string search in at least two phrasings, and read each place found with the decision that gates it.
 3. Give the verdict the rubric gives, with the location. The note of a verdict below met says what the replacement does instead.
+4. For a verdict below met, give the outcome of the rubric's § In use, and after it, in one sentence, the case and what is left behind.
 
 ## Each addition
 
@@ -143,14 +144,16 @@ Search the source for the same behaviour: for an effect, the same operation on t
 - `internal`: internal storage or its mechanics, as the rubric defines them;
 - `no behaviour`: a change of structure, naming or layout, or a shipped test, which the rubric does not charge.
 
+For one ruled `added`, give the outcome of the rubric's § In use too.
+
 ## Output
 
 Write `<WORK>/grades/verify-<GROUP>.md`:
 1. `## Header`: the files read, the searches run, and the key errors with their source lines, or none.
-2. One `## <key>` section per key, holding `| Fact | Tag | Verdict | Location | Note |`, one row per fact listed, the Fact cell holding the id alone (`F12`), the Note citing the source lines read.
-3. `## Additions`: `| Addition | Ruling | Source lines | Note |`, one row per addition listed.
+2. One `## <key>` section per key, holding `| Fact | Tag | Verdict | Location | Note | In use |`, one row per fact listed, the Fact cell holding the id alone (`F12`), the Note citing the source lines read. In use stays empty for `met`.
+3. `## Additions`: `| Addition | Ruling | Source lines | Note | In use |`, one row per addition listed.
 
-Final message, under 100 words: the verdict counts per key, the addition rulings, the key errors.
+Final message, under 100 words: the verdict counts per key, the addition rulings, the key errors, each `wrong, untold` by its id.
 ```
 
 For a disagreement, give a fresh agent the Verifier brief with the Facts and Additions lines, § Each fact and § Each addition replaced by:
@@ -160,7 +163,7 @@ For a disagreement, give a fresh agent the Verifier brief with the Facts and Add
 
 ## Disagreements
 
-Read the key fact, the source lines it cites and both locations. Search the replacement and each library for every value the fact states, with a fixed-string search in at least two phrasings, and give the verdict the lines prove. The note says which verdict it agrees with, and what the other one missed.
+Read the key fact, the source lines it cites and both locations. Search the replacement and each library for every value the fact states, with a fixed-string search in at least two phrasings, and give the verdict the lines prove, with the outcome of the rubric's § In use when it is below met. The note says which verdict it agrees with, and what the other one missed.
 ```
 
 Its output is `<WORK>/grades/verify-disagreements.md`, without the Additions section.

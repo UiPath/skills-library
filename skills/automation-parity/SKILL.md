@@ -7,7 +7,7 @@ description: "Check how faithfully a UiPath replacement reproduces the automatio
 
 > UiPath-approved community skill. Maintained by its author.
 
-A team has replaced an automation (A, the source) with UiPath projects (B, the replacement) and wants to know how much of A's behaviour B keeps. This skill writes answer keys from A that never see B, grades B against them fact by fact, lists what B adds, re-grades every difference blind, matches the differences to the changes the owner made on purpose, and scores the result by script. The output is a report per pair of components: a score, every difference with A's and B's lines, the additions, the intended changes, and what to raise with the owner.
+A team has replaced an automation (A, the source) with UiPath projects (B, the replacement) and wants to know how much of A's behaviour B keeps. This skill writes answer keys from A that never see B, grades B against them fact by fact, lists what B adds, re-grades every difference blind, matches the differences to the changes the owner made on purpose, and scores the result by script. The output is a report per pair of components: a score, every difference with A's and B's lines and what it does in use, the additions, the intended changes, and what to raise with the owner.
 
 ## When to use
 
@@ -56,10 +56,11 @@ A team has replaced an automation (A, the source) with UiPath projects (B, the r
 ### 4. Verify
 
 1. List every fact below met (and the `met` rows of step 3.2), by id only, never with a verdict. List the additions: each effect marked `added`, and each line of every grade's Build additions, numbered `B1` onwards. Start one verifier per group for the facts and one for the additions (Verifier brief).
-2. Run `node <SKILL_DIR>/scripts/parity-score.mjs disagree <the grades, comma-separated> <the verify files, comma-separated>`. Each fact it prints as `not graded again` goes back to its verifier. All the others go to one fresh agent with both verdicts, locations and notes, neither marked as the first (the disagreement form of the brief). Each of its verdicts that differs from the grade becomes a line `- <key> F<n>: <old> -> <new> (verification)` under a `## Re-grade` heading at the end of the grade file that holds the fact; add the heading when the file has none.
+2. Run `node <SKILL_DIR>/scripts/parity-score.mjs disagree <the grades, comma-separated> <the verify files, comma-separated>`. Each fact it prints as `not graded again` goes back to its verifier. All the others go to one fresh agent with both verdicts, locations and notes, neither marked as the first (the disagreement form of the brief). Its outcome in use replaces the verifier's. Each of its verdicts that differs from the grade becomes a line `- <key> F<n>: <old> -> <new> (verification)` under a `## Re-grade` heading at the end of the grade file that holds the fact; add the heading when the file has none.
 3. A key error a verifier reports: read the source lines it cites; correct the fact in the key, appending ` Corrected <date> from the source (<file>:<lines>).`, and re-grade the row when the correction changes it.
-4. An addition ruled `keyed`, `same as` another, `internal` or `no behaviour` is no addition. One ruled `not keyed` is a fact the key lacks: write it into the key, dated, with the source lines; the group's grader grades it into its own file and its verifier re-grades it. An addition ruled `not keyed` that the rubric calls internal (an item's priority or status) stays internal; say so in the report.
-5. Run `node <SKILL_DIR>/scripts/parity-score.mjs score <the grades>`: the score before reconciliation.
+4. Read every `wrong, untold` and `stops, untold` in B's lines yourself, and in the package documentation where it rests on what an activity does by itself: these lead the report. One that does not hold goes back to its verifier with the lines.
+5. An addition ruled `keyed`, `same as` another, `internal` or `no behaviour` is no addition. One ruled `not keyed` is a fact the key lacks: write it into the key, dated, with the source lines; the group's grader grades it into its own file and its verifier re-grades it. An addition ruled `not keyed` that the rubric calls internal (an item's priority or status) stays internal; say so in the report.
+6. Run `node <SKILL_DIR>/scripts/parity-score.mjs score <the grades>`: the score before reconciliation.
 
 ### 5. Reconcile
 
@@ -87,4 +88,5 @@ A team has replaced an automation (A, the source) with UiPath projects (B, the r
 | A change item the replacement does draws no difference | The key names where a value comes from, not the value | The Key writer brief: each configuration value as shipped; step 5.4 checks the items matched by nothing |
 | A role's output file never appears | The role started agents of its own, whose results come back to you, not to it | The briefs say to start no agents; start the role again, fresh |
 | A verifier grades facts it was not given | The brief's "no others" line ignored | Harmless when its extra rows agree with the grades; `disagree` shows any that do not |
+| Two agents agree on a verdict, and it is wrong | Both took for known what an activity does by itself, such as creating a missing folder | The rubric's Evidence section: read it in the package's documentation, and name the page in the Note |
 | Several graders list the same build addition | Each grader sees the whole replacement | The additions verifier rules duplicates `same as` |
