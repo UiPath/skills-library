@@ -32,8 +32,21 @@ An effect of the replacement matches a key fact when both do the same operation 
 - Code of the source that no input reaches, as shipped, and values it reads or computes that nothing uses: a fact about them is met by a replacement that lacks them.
 - Tests the replacement ships: they are evidence (§ Evidence), never an addition.
 
+## In use
+
+A verdict says that a behaviour differs, not what the difference does to somebody. For each verdict below met and each addition ruled `added`, the verifier follows the case it covers through the replacement to the end of the run, and of the next run where the case goes on, and names one of:
+
+- `none`: the outcome differs in nothing a person or another system would notice.
+- `stops, told`: work is left undone, nothing wrong is written, sent or lost, and a person learns of it: a message, or a run that ends as failed. A queue item or a row marked as failed counts only where the automation or its documents show that somebody looks there.
+- `stops, untold`: the same, and nobody learns that something was left undone. A line in the log alone tells nobody.
+- `wrong, told`: something wrong is written, sent, doubled or lost, and a person is told that something is wrong with it.
+- `wrong, untold`: something wrong is written, sent, doubled or lost, and nobody is told.
+
+It never changes a verdict or a score. An addition that does its work and harms nothing is `none`.
+
 ## Evidence
 
 - Grade what the code and configuration do, never what a comment, README or design document says they do.
 - A run decides any fact it proves or disproves: a script step run over inputs you write, a test that exercises the real code path. Run a test the replacement ships only when it calls no tenant and no other system; it counts only when it runs the real code, not a stub.
+- What an activity does by itself (it creates a missing folder, replaces a file, ends without an error, waits) is read in its package's documentation or source at the version the project pins, never taken for known. A verdict that rests on it says so in the Note, with the page read.
 - Read the source only to settle what a key fact means. A key fact the source contradicts is graded as written and reported as a key defect, with the source lines.

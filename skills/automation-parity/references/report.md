@@ -12,21 +12,23 @@ Write `<WORK>/report.md` from this template. Take every score from `parity-score
 | <source components> → <replacement components> | <points>/<max> (<%>) | | | | | | |
 | **All pairs** | | | | | | | |
 
-Each fact of the source's keys counts, core weighing 2 and detail 1; matched and intended score 1, partial 0.5, missing and differs 0. Additions are listed, never scored. Score before reconciliation: <points>/<max> (<%>). Not migrated: <source components with no counterpart, or none>.
+Each fact of the source's keys counts, core weighing 2 and detail 1; matched and intended score 1, partial 0.5, missing and differs 0. Additions are listed, never scored. Score before reconciliation: <points>/<max> (<%>). In use, of the differences and additions the owner did not intend: <n> do something wrong and nobody is told, <n> leave work undone and nobody is told, <n> are told or change nothing. Not migrated: <source components with no counterpart, or none>.
 
 ## <pair>
 
-### Differences, core first
+### Differences
 
-| Fact | Tag | The source does (file:lines, or object and step ids) | The replacement does (location) | Verdict | Ruling |
-| --- | --- | --- | --- | --- | --- |
+`wrong, untold` first, then `stops, untold`, then the rest, core before detail.
+
+| Fact | Tag | The source does (file:lines, or object and step ids) | The replacement does (location) | In use | Verdict | Ruling |
+| --- | --- | --- | --- | --- | --- | --- |
 
 ### Added
 
 Effects and other behaviour the replacement has and the source does not, each verified in both.
 
-| Addition | The replacement does (location) | Ruling |
-| --- | --- | --- |
+| Addition | The replacement does (location) | In use | Ruling |
+| --- | --- | --- | --- |
 
 ### Intended
 
